@@ -1,18 +1,19 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  Private static hosting for Mothership GM on S3 and CloudFront with
-  SHA-256 KeyValueStore HTTP Basic Auth and GitHub Actions OIDC deployment -
-  near-$0/mo hosting with revocable guest demo credentials
+  Private static hosting and server-side LLM proxy for Mothership GM on S3,
+  CloudFront OAC, Lambda, SSM SecureString, and SHA-256 KeyValueStore HTTP
+  Basic Auth - near-$0/mo hosting with zero browser-side LLM API keys
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
   com.aws.cloudformation.Context:
-    arch: S3 private origin -> CloudFront OAC + JS 2.0 SHA-256 Basic Auth fn (KVS) + CSP policy <- GitHub Actions OIDC deploy role
+    arch: S3 + Lambda Function URL (OAC AWS_IAM) <- CloudFront + JS 2.0 SHA-256 Basic Auth (KVS) + CSP <- GitHub OIDC deploy role
     must:
       - fail closed (401) when KVS has no owner_auth_sha256 or digest mismatches
-      - no secrets in template, fn code, or git; only SHA-256 auth digests live in KVS
-      - S3 stays private; only CloudFront OAC via aws:SourceArn & aws:SourceAccount can read
+      - strip Authorization header in BasicAuthFunction before forwarding to origins
+      - no secrets in template, fn code, or git; auth hashes live in KVS & LLM API key lives in SSM SecureString
+      - S3 & Lambda stay private; only CloudFront OAC via aws:SourceArn & aws:SourceAccount can invoke/read
 
 Parameters:
   GitHubRepo:
@@ -84,6 +85,178 @@ Resources:
         SigningBehavior: always
         SigningProtocol: sigv4
 
+  LambdaOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: SigV4 OAC signs requests to AWS_IAM Lambda Function URL so direct public calls to Lambda fail with 403
+        must:
+          - OriginAccessControlOriginType must be lambda & SigningBehavior always
+        mutable: review-required
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-lambda-oac'
+        Description: !Sub 'Origin Access Control for ${AWS::StackName} private LLM proxy Lambda URL'
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  LlmProxyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: explicit log group caps CloudWatch log retention at 14d so demo logging stays ~$0
+        must:
+          - never log API keys or full user prompts in Lambda
+        mutable: free-to-tune
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-llm-proxy'
+      RetentionInDays: 14
+
+  LlmProxyRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege execution role for LLM proxy; reads only /<stack>/llm/* SSM params and writes to its own log group
+        must:
+          - keep ssm:GetParameters scoped to /<stack>/llm/* and kms:Decrypt conditioned on kms:ViaService
+        mutable: review-required
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LlmProxyPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteProxyLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LlmProxyLogGroup.Arn
+              - Sid: ReadLlmSsmConfig
+                Effect: Allow
+                Action:
+                  - ssm:GetParameters
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/llm/*'
+              - Sid: DecryptSsmSecureStrings
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+
+  LlmProxyFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: LlmProxyLogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: server-side OpenAI-compatible proxy reading API key from SSM SecureString (Standard tier $0/mo) so keys never touch the browser; ARM64 On-Demand scales to zero
+        must:
+          - only forward to server-configured HTTPS base-url from SSM (prevent SSRF)
+          - timeout <= CloudFront OriginReadTimeout (60s)
+        mutable: change-with-constraints
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-llm-proxy'
+      Runtime: nodejs22.x
+      Architectures:
+        - arm64
+      Handler: index.handler
+      Role: !GetAtt LlmProxyRole.Arn
+      MemorySize: 256
+      Timeout: 60
+      Environment:
+        Variables:
+          SSM_PREFIX: !Sub '/${AWS::StackName}/llm'
+      Code:
+        ZipFile: |
+          const { SSMClient, GetParametersCommand } = require('@aws-sdk/client-ssm');
+          const ssm = new SSMClient({});
+          const PREFIX = process.env.SSM_PREFIX;
+          const MAX_BYTES = 524288;
+          let cache = { exp: 0, cfg: null };
+          const json = (statusCode, body) => ({
+            statusCode,
+            headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+            body: JSON.stringify(body),
+          });
+          async function loadConfig() {
+            const now = Date.now();
+            if (cache.cfg && now < cache.exp) return cache.cfg;
+            const names = [`${PREFIX}/base-url`, `${PREFIX}/model`, `${PREFIX}/api-key`];
+            const res = await ssm.send(new GetParametersCommand({ Names: names, WithDecryption: true }));
+            const map = Object.fromEntries((res.Parameters || []).map((p) => [p.Name, (p.Value || '').trim()]));
+            const baseUrl = (map[`${PREFIX}/base-url`] || '').replace(/\/+$/, '');
+            const model = map[`${PREFIX}/model`] || '';
+            const apiKey = map[`${PREFIX}/api-key`] || '';
+            if (!baseUrl.startsWith('https://') || !apiKey) return null;
+            cache = { exp: now + 60000, cfg: { baseUrl, model, apiKey } };
+            return cache.cfg;
+          }
+          function completionsUrl(baseUrl) {
+            if (baseUrl.endsWith('/chat/completions')) return baseUrl;
+            return baseUrl.endsWith('/v1') ? `${baseUrl}/chat/completions` : `${baseUrl}/v1/chat/completions`;
+          }
+          exports.handler = async (event) => {
+            const method = (event.requestContext?.http?.method || '').toUpperCase();
+            const path = event.rawPath || '';
+            const cfg = await loadConfig();
+            if (!cfg) return json(503, { error: 'LLM proxy not configured. Run scripts/manage-llm.sh set.' });
+            if (method === 'GET' && (path === '/api/llm/v1/models' || path === '/api/llm/models')) {
+              let host = 'configured';
+              try { host = new URL(cfg.baseUrl).hostname; } catch {}
+              return json(200, { object: 'list', proxy: true, provider: host, defaultModel: cfg.model, data: cfg.model ? [{ id: cfg.model, object: 'model' }] : [] });
+            }
+            if (method === 'POST' && path === '/api/llm/v1/chat/completions') {
+              const raw = event.isBase64Encoded ? Buffer.from(event.body || '', 'base64').toString('utf8') : (event.body || '');
+              if (Buffer.byteLength(raw, 'utf8') > MAX_BYTES) return json(413, { error: 'Payload exceeds 512 KB.' });
+              let input;
+              try { input = JSON.parse(raw); } catch { return json(400, { error: 'Invalid JSON.' }); }
+              if (!Array.isArray(input.messages) || input.messages.length === 0) return json(400, { error: 'messages required.' });
+              const model = (typeof input.model === 'string' && input.model.trim()) ? input.model.trim() : cfg.model;
+              if (!model) return json(400, { error: 'No model configured.' });
+              const max_tokens = Math.min(Math.max(1, Number(input.max_tokens) || 2048), 4096);
+              const t = Number(input.temperature);
+              const temperature = Number.isFinite(t) ? Math.min(Math.max(0, t), 2) : 0.7;
+              try {
+                const up = await fetch(completionsUrl(cfg.baseUrl), {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.apiKey}` },
+                  body: JSON.stringify({ model, messages: input.messages, temperature, max_tokens }),
+                });
+                return {
+                  statusCode: up.status,
+                  headers: { 'content-type': up.headers.get('content-type') || 'application/json', 'cache-control': 'no-store' },
+                  body: await up.text(),
+                };
+              } catch (err) {
+                console.error('Upstream LLM error:', err.name || 'Error');
+                return json(502, { error: 'Upstream LLM provider unreachable.' });
+              }
+            }
+            return json(404, { error: 'Not found' });
+          };
+
+  LlmProxyFunctionUrl:
+    Type: AWS::Lambda::Url
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: HTTPS endpoint for LlmProxyFunction locked to AWS_IAM so only CloudFront OAC can call it
+        must:
+          - AuthType must stay AWS_IAM (never NONE)
+        mutable: must-never-change
+    Properties:
+      TargetFunctionArn: !GetAtt LlmProxyFunction.Arn
+      AuthType: AWS_IAM
+
   AuthKeyValueStore:
     Type: AWS::CloudFront::KeyValueStore
     Metadata:
@@ -100,10 +273,11 @@ Resources:
     Type: AWS::CloudFront::Function
     Metadata:
       com.aws.cloudformation.Context:
-        why: viewer-request edge gate runs before CloudFront cache lookup so cached assets stay private; compares SHA-256 digests against owner_auth_sha256 and revocable demo_auth_sha256
+        why: viewer-request edge gate runs before CloudFront cache lookup on both S3 and /api/llm/*; strips Authorization header after auth so Basic Auth never leaks to origins or collides with Lambda OAC SigV4
         must:
           - runtime >= cloudfront-js-2.0 required for cf.kvs() & crypto.createHash('sha256')
           - must remain fail-closed (401) if KVS keys are missing or lookup throws
+          - must delete request.headers.authorization before returning request
         mutable: review-required
     Properties:
       Name: !Sub '${AWS::StackName}-basic-auth'
@@ -149,10 +323,12 @@ Resources:
             const digest = crypto.createHash('sha256').update(authHeader).digest('hex');
             const ownerHash = await getKey('owner_auth_sha256');
             if (safeEqualHex64(digest, ownerHash)) {
+              delete request.headers.authorization;
               return request;
             }
             const demoHash = await getKey('demo_auth_sha256');
             if (safeEqualHex64(digest, demoHash)) {
+              delete request.headers.authorization;
               return request;
             }
           }
@@ -171,7 +347,7 @@ Resources:
     Type: AWS::CloudFront::ResponseHeadersPolicy
     Metadata:
       com.aws.cloudformation.Context:
-        why: custom policy adds CSP on top of standard HSTS/X-Frame-Options/nosniff/Referrer-Policy at $0 cost; allows bundled pdf.worker.mjs, Google Fonts, React inline styles, and user-configured LLM endpoints
+        why: custom policy adds CSP on top of standard HSTS/X-Frame-Options/nosniff/Referrer-Policy at $0 cost; allows bundled pdf.worker.mjs, Google Fonts, React inline styles, same-origin /api/llm proxy, and optional user-configured LLM endpoints
         must:
           - keep object-src 'none', frame-ancestors 'none', script-src 'self', worker-src 'self'
           - keep IncludeSubdomains/Preload false while using shared cloudfront.net domain
@@ -212,15 +388,16 @@ Resources:
     Type: AWS::CloudFront::Distribution
     Metadata:
       com.aws.cloudformation.Context:
-        why: HTTPS CDN within CloudFront free tier (PriceClass_100); attaches managed CachingOptimized and custom SecurityHeadersPolicy
+        why: HTTPS CDN within CloudFront free tier (PriceClass_100); routes static files to private S3 OAC and /api/llm/* to private Lambda OAC, both gated by BasicAuthFunction
         must:
-          - keep BasicAuthFunction on viewer-request so every request authorizes before cache
-          - keep ViewerProtocolPolicy redirect-to-https so Basic Auth credentials never travel over plain HTTP
+          - keep BasicAuthFunction on viewer-request for BOTH DefaultCacheBehavior and /api/llm/*
+          - keep ViewerProtocolPolicy redirect-to-https on all behaviors
+          - keep CachingDisabled on /api/llm/* so LLM prompts/responses are never cached
         mutable: change-with-constraints
     Properties:
       DistributionConfig:
         Enabled: true
-        Comment: !Sub '${AWS::StackName} private static site'
+        Comment: !Sub '${AWS::StackName} private static site and LLM proxy'
         DefaultRootObject: index.html
         HttpVersion: http2and3
         IPV6Enabled: true
@@ -231,6 +408,39 @@ Resources:
             OriginAccessControlId: !GetAtt OriginAccessControl.Id
             S3OriginConfig:
               OriginAccessIdentity: ''
+          - Id: LambdaLlmOrigin
+            DomainName: !Select [2, !Split ['/', !GetAtt LlmProxyFunctionUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt LambdaOriginAccessControl.Id
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+              OriginReadTimeout: 60
+        CacheBehaviors:
+          - PathPattern: /api/llm/*
+            TargetOriginId: LambdaLlmOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+              - PUT
+              - POST
+              - PATCH
+              - DELETE
+            CachedMethods:
+              - GET
+              - HEAD
+            Compress: true
+            # AWS Managed CachingDisabled
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            # AWS Managed AllViewerExceptHostHeader (forwards x-amz-content-sha256 for Lambda OAC POSTs)
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt BasicAuthFunction.FunctionARN
         DefaultCacheBehavior:
           TargetOriginId: S3Origin
           ViewerProtocolPolicy: redirect-to-https
@@ -249,6 +459,37 @@ Resources:
               FunctionARN: !GetAtt BasicAuthFunction.FunctionARN
         ViewerCertificate:
           CloudFrontDefaultCertificate: true
+
+  LlmProxyInvokeFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: grants CloudFront OAC InvokeFunctionUrl on this distribution only (part 1 of 2 required for Lambda OAC)
+        must:
+          - keep SourceArn & SourceAccount pinned to this Distribution and Account
+        mutable: review-required
+    Properties:
+      FunctionName: !Ref LlmProxyFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      FunctionUrlAuthType: AWS_IAM
+      SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+      SourceAccount: !Ref AWS::AccountId
+
+  LlmProxyInvokeFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: grants CloudFront OAC InvokeFunction on this distribution only (part 2 of 2 required for Lambda OAC)
+        must:
+          - keep SourceArn & SourceAccount pinned to this Distribution and Account
+        mutable: review-required
+    Properties:
+      FunctionName: !Ref LlmProxyFunction
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+      SourceAccount: !Ref AWS::AccountId
 
   SiteBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -362,3 +603,9 @@ Outputs:
   GitHubDeployRoleArn:
     Description: IAM role ARN for GitHub Actions OIDC (set as GitHub repo variable AWS_DEPLOY_ROLE_ARN)
     Value: !GetAtt GitHubDeployRole.Arn
+  LlmSsmPrefix:
+    Description: SSM Parameter Store prefix for server-side LLM configuration (base-url, model, api-key)
+    Value: !Sub '/${AWS::StackName}/llm'
+  LlmProxyFunctionUrl:
+    Description: Private Lambda Function URL (AWS_IAM protected; direct public access returns 403)
+    Value: !GetAtt LlmProxyFunctionUrl.FunctionUrl

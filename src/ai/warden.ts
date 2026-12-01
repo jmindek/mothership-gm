@@ -14,6 +14,13 @@ export class Warden {
   }
 
   /**
+   * Update active LLM configuration without resetting conversation history.
+   */
+  setConfig(config: LLMConfig): void {
+    this.config = config;
+  }
+
+  /**
    * Initialize the Warden with a system prompt.
    */
   initialize(adventure: Adventure | null): void {

@@ -1,5 +1,6 @@
 // ─── OpenAI-Compatible LLM Adapter ───────────────────────────────────────────
-// Works with LiteLLM proxy (qwen-35b-hifi), Ollama, vLLM, LM Studio, etc.
+// Works with the built-in CloudFront/Lambda proxy (/api/llm), LiteLLM, Ollama,
+// vLLM, LM Studio, OpenRouter, OpenAI, etc.
 
 export interface LLMConfig {
   baseUrl: string;
@@ -24,23 +25,58 @@ const DEFAULT_CONFIG: Partial<LLMConfig> = {
   maxTokens: 2048,
 };
 
-// Default LiteLLM proxy settings
-export const DEFAULT_LITELLM_CONFIG: LLMConfig = {
-  baseUrl: 'http://localhost:4000',
-  model: 'qwen-35b-hifi',
-  apiKey: '',
-  temperature: 0.7,
-  maxTokens: 2048,
-};
+function isHostedOrigin(): boolean {
+  if (typeof window === 'undefined' || !window.location?.hostname) {
+    return false;
+  }
+  const host = window.location.hostname;
+  return host !== 'localhost' && host !== '127.0.0.1';
+}
+
+export function isServerProxyUrl(baseUrl: string): boolean {
+  return baseUrl.trim().startsWith('/');
+}
+
+function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '');
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+// Defaults to the server-side /api/llm proxy when hosted on AWS (API key stays
+// in SSM Parameter Store), or local LiteLLM when running on localhost.
+export const DEFAULT_LITELLM_CONFIG: LLMConfig = isHostedOrigin()
+  ? {
+      baseUrl: '/api/llm',
+      model: '',
+      apiKey: '',
+      temperature: 0.7,
+      maxTokens: 2048,
+    }
+  : {
+      baseUrl: 'http://localhost:4000',
+      model: 'qwen-35b-hifi',
+      apiKey: '',
+      temperature: 0.7,
+      maxTokens: 2048,
+    };
 
 /**
- * Generate a response from an OpenAI-compatible API.
+ * Generate a response from an OpenAI-compatible API or the /api/llm server proxy.
  */
 export async function generate(
   config: LLMConfig,
   messages: LLMMessage[],
 ): Promise<LLMResponse> {
-  const url = `${config.baseUrl}/v1/chat/completions`;
+  const base = normalizeBaseUrl(config.baseUrl);
+  const url = `${base}/v1/chat/completions`;
+  const useProxy = isServerProxyUrl(base);
 
   const body = {
     model: config.model,
@@ -48,19 +84,23 @@ export async function generate(
     temperature: config.temperature ?? DEFAULT_CONFIG.temperature,
     max_tokens: config.maxTokens ?? DEFAULT_CONFIG.maxTokens,
   };
+  const payload = JSON.stringify(body);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
 
-  if (config.apiKey) {
+  if (useProxy) {
+    // Required by CloudFront OAC (SigV4) for POST requests to AWS_IAM Lambda URLs
+    headers['x-amz-content-sha256'] = await sha256Hex(payload);
+  } else if (config.apiKey) {
     headers['Authorization'] = `Bearer ${config.apiKey}`;
   }
 
   const response = await fetch(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: payload,
   });
 
   if (!response.ok) {
@@ -82,14 +122,17 @@ export async function generate(
 }
 
 /**
- * Check if a local LLM server is available.
+ * Check if the configured LLM server or /api/llm proxy is available.
  */
 export async function isAvailable(config: LLMConfig): Promise<boolean> {
   try {
-    const url = `${config.baseUrl}/v1/models`;
-    const response = await fetch(url, {
-      headers: config.apiKey ? { 'Authorization': `Bearer ${config.apiKey}` } : {},
-    });
+    const base = normalizeBaseUrl(config.baseUrl);
+    const url = `${base}/v1/models`;
+    const headers: Record<string, string> = {};
+    if (!isServerProxyUrl(base) && config.apiKey) {
+      headers['Authorization'] = `Bearer ${config.apiKey}`;
+    }
+    const response = await fetch(url, { headers });
     return response.ok;
   } catch {
     return false;
