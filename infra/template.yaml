@@ -544,10 +544,10 @@ Resources:
     Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: least-privilege deploy role assumed by GitHub Actions on DeployBranch pushes only
+        why: least-privilege deploy and power-toggle role assumed by GitHub Actions on DeployBranch only
         must:
           - trust policy sub must stay pinned to exact GitHubRepo + DeployBranch (no wildcards)
-          - permissions limited strictly to SiteBucket sync & Distribution invalidation
+          - permissions limited strictly to SiteBucket sync & Distribution invalidation/power toggle
         mutable: review-required
     Properties:
       Description: !Sub 'GitHub Actions OIDC deploy role for ${GitHubRepo} (${DeployBranch})'
@@ -585,6 +585,9 @@ Resources:
                 Effect: Allow
                 Action:
                   - cloudfront:CreateInvalidation
+                  - cloudfront:GetDistribution
+                  - cloudfront:GetDistributionConfig
+                  - cloudfront:UpdateDistribution
                 Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
 
 Outputs:

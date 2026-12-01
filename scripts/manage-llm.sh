@@ -5,9 +5,10 @@ set -euo pipefail
 # tier = $0/month) so your LLM API key never touches the browser or git.
 #
 # Usage:
-#   AWS_PROFILE=jerry-builder ./scripts/manage-llm.sh set     # Set upstream URL, model, and API key
-#   AWS_PROFILE=jerry-builder ./scripts/manage-llm.sh status  # Show configured URL/model (never prints key)
-#   AWS_PROFILE=jerry-builder ./scripts/manage-llm.sh clear   # Remove LLM proxy parameters
+#   AWS_PROFILE=jerry-builder ./scripts/manage-llm.sh set      # Set upstream URL, model, and API key
+#   AWS_PROFILE=jerry-builder ./scripts/manage-llm.sh set-key  # Set/rotate only the encrypted API key
+#   AWS_PROFILE=jerry-builder ./scripts/manage-llm.sh status   # Show configured URL/model (never prints key)
+#   AWS_PROFILE=jerry-builder ./scripts/manage-llm.sh clear    # Remove LLM proxy parameters
 
 STACK_NAME="${STACK_NAME:-mothership-gm}"
 PREFIX="/${STACK_NAME}/llm"
@@ -17,7 +18,7 @@ if [[ -n "${AWS_REGION:-}" ]]; then
 fi
 
 usage() {
-  echo "Usage: [AWS_PROFILE=jerry-builder] [STACK_NAME=mothership-gm] $0 {set|status|clear}" >&2
+  echo "Usage: [AWS_PROFILE=jerry-builder] [STACK_NAME=mothership-gm] $0 {set|set-key|status|clear}" >&2
   exit 1
 }
 
@@ -49,19 +50,19 @@ case "$ACTION" in
       exit 1
     fi
 
-    aws ssm put-parameter "${REGION_ARGS[@]}" \
+    aws ssm put-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
       --name "${PREFIX}/base-url" \
       --type String \
       --value "$base_url" \
       --overwrite >/dev/null
 
-    aws ssm put-parameter "${REGION_ARGS[@]}" \
+    aws ssm put-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
       --name "${PREFIX}/model" \
       --type String \
       --value "$model_id" \
       --overwrite >/dev/null
 
-    aws ssm put-parameter "${REGION_ARGS[@]}" \
+    aws ssm put-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
       --name "${PREFIX}/api-key" \
       --type SecureString \
       --value "$api_key" \
@@ -70,10 +71,32 @@ case "$ACTION" in
     echo "Updated ${PREFIX}/{base-url,model,api-key}."
     echo "Changes take effect within 60 seconds (Lambda config cache TTL)."
     ;;
+  set-key)
+    if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
+      read -r -s -p "Upstream API key (press Enter to use \$OPENROUTER_API_KEY from your shell): " api_key
+      echo
+      api_key="${api_key:-$OPENROUTER_API_KEY}"
+    else
+      read -r -s -p "Upstream API key (stored encrypted as SSM SecureString): " api_key
+      echo
+    fi
+    if [[ -z "$api_key" ]]; then
+      echo "Error: API key cannot be empty." >&2
+      exit 1
+    fi
+
+    aws ssm put-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
+      --name "${PREFIX}/api-key" \
+      --type SecureString \
+      --value "$api_key" \
+      --overwrite >/dev/null
+
+    echo "Updated ${PREFIX}/api-key (SecureString). Takes effect within 60 seconds."
+    ;;
   status)
-    base_url="$(aws ssm get-parameter "${REGION_ARGS[@]}" --name "${PREFIX}/base-url" --query 'Parameter.Value' --output text 2>/dev/null || echo '(not set)')"
-    model_id="$(aws ssm get-parameter "${REGION_ARGS[@]}" --name "${PREFIX}/model" --query 'Parameter.Value' --output text 2>/dev/null || echo '(not set)')"
-    if aws ssm get-parameter "${REGION_ARGS[@]}" --name "${PREFIX}/api-key" --query 'Parameter.Type' --output text >/dev/null 2>&1; then
+    base_url="$(aws ssm get-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} --name "${PREFIX}/base-url" --query 'Parameter.Value' --output text 2>/dev/null || echo '(not set)')"
+    model_id="$(aws ssm get-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} --name "${PREFIX}/model" --query 'Parameter.Value' --output text 2>/dev/null || echo '(not set)')"
+    if aws ssm get-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} --name "${PREFIX}/api-key" --query 'Parameter.Type' --output text >/dev/null 2>&1; then
       key_status="set (SecureString, hidden)"
     else
       key_status="(not set)"
@@ -84,7 +107,7 @@ case "$ACTION" in
     echo "  api-key:  ${key_status}"
     ;;
   clear)
-    aws ssm delete-parameters "${REGION_ARGS[@]}" \
+    aws ssm delete-parameters ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
       --names "${PREFIX}/base-url" "${PREFIX}/model" "${PREFIX}/api-key" >/dev/null
     echo "Cleared ${PREFIX}/{base-url,model,api-key}. Proxy will return 503 until reconfigured."
     ;;

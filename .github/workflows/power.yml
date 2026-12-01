@@ -1,0 +1,42 @@
+name: Power On/Off (CloudFront)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Turn CloudFront off between demos, on before a demo, or check status"
+        required: true
+        default: status
+        type: choice
+        options:
+          - status
+          - off
+          - on
+
+permissions: {}
+
+concurrency:
+  group: power-aws
+  cancel-in-progress: false
+
+jobs:
+  power:
+    name: CloudFront Power (${{ inputs.action }})
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+
+      - name: Run power action
+        env:
+          DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: ./scripts/power.sh "${{ inputs.action }}"
