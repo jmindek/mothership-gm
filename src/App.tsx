@@ -17,7 +17,7 @@ import {
 import { initProgress } from './adventures/progress';
 import { getFirstScene } from './adventures/loader';
 import { Warden } from './ai/warden';
-import { DEFAULT_LITELLM_CONFIG, type LLMConfig } from './ai/llm/openai-compatible';
+import { DEFAULT_LITELLM_CONFIG, isAvailable, type LLMConfig } from './ai/llm/openai-compatible';
 import type { GameState, CrewMember, ShipSystemName, Adventure } from './types';
 
 type AppView = 'home' | 'new-game-pdf' | 'console';
@@ -295,15 +295,8 @@ export function App() {
   );
 
   // Test LLM connection
-  const handleTestLLM = async () => {
-    try {
-      const res = await fetch(`${config.baseUrl}/models`, {
-        headers: config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {},
-      });
-      return res.ok;
-    } catch {
-      return false;
-    }
+  const handleTestLLM = async (testConfig: LLMConfig) => {
+    return isAvailable(testConfig);
   };
 
   return (
@@ -349,7 +342,12 @@ export function App() {
           <div style={styles.modalCard}>
             <ConfigPanel
               config={config}
-              onSave={(newCfg) => setConfig(newCfg)}
+              onSave={(newCfg) => {
+                setConfig(newCfg);
+                if (warden) {
+                  warden.setConfig(newCfg);
+                }
+              }}
               onTest={handleTestLLM}
               isAvailable={true}
               onClose={() => setShowConfigModal(false)}

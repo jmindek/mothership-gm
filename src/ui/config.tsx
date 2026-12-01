@@ -6,7 +6,7 @@ import { DEFAULT_LITELLM_CONFIG, type LLMConfig } from '../ai/llm/openai-compati
 interface ConfigPanelProps {
   config: LLMConfig;
   onSave: (config: LLMConfig) => void;
-  onTest: () => Promise<boolean>;
+  onTest: (config: LLMConfig) => Promise<boolean>;
   isAvailable: boolean;
   onClose?: () => void;
 }
@@ -28,7 +28,7 @@ export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: Co
     setTesting(true);
     setTestResult(null);
     try {
-      const result = await onTest();
+      const result = await onTest(localConfig);
       setTestResult(result ? 'Connected to Warden endpoint!' : 'Connection failed');
     } catch {
       setTestResult('Connection failed');
@@ -72,28 +72,28 @@ export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: Co
           style={styles.input}
         />
         <span style={styles.hint}>
-          LiteLLM: http://localhost:4000 | Ollama: http://localhost:11434/v1 | vLLM: http://localhost:8000/v1
+          AWS Proxy: /api/llm (server-side key) | LiteLLM: http://localhost:4000 | Ollama: http://localhost:11434/v1
         </span>
       </div>
 
       <div style={styles.field}>
-        <label style={styles.label}>MODEL IDENTIFIER</label>
+        <label style={styles.label}>MODEL IDENTIFIER (BLANK = SERVER DEFAULT FOR /api/llm)</label>
         <input
           type="text"
           value={localConfig.model}
           onChange={(e) => updateConfig('model', e.target.value)}
-          placeholder="qwen-35b-hifi"
+          placeholder="Leave blank to use AWS proxy default model"
           style={styles.input}
         />
       </div>
 
       <div style={styles.field}>
-        <label style={styles.label}>API KEY (OPTIONAL FOR LOCAL SERVERS)</label>
+        <label style={styles.label}>API KEY (NOT NEEDED FOR /api/llm PROXY OR LOCAL SERVERS)</label>
         <input
           type="password"
           value={localConfig.apiKey}
           onChange={(e) => updateConfig('apiKey', e.target.value)}
-          placeholder="Leave blank for local Ollama/LiteLLM"
+          placeholder="Managed server-side when using /api/llm"
           style={styles.input}
         />
       </div>
