@@ -17,9 +17,9 @@ Metadata:
 Parameters:
   GitHubRepo:
     Type: String
-    Default: jmindek/mothership-gm
-    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
-    Description: GitHub repository (owner/name) allowed to deploy via OIDC.
+    Default: jmindek@1927657/mothership-gm@1430521673
+    AllowedPattern: '^[A-Za-z0-9_.-]+(@[0-9]+)?/[A-Za-z0-9_.-]+(@[0-9]+)?$'
+    Description: GitHub repository identifier (owner[@id]/name[@id]) matching the OIDC sub claim.
   DeployBranch:
     Type: String
     Default: main
