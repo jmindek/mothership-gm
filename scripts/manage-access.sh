@@ -25,7 +25,7 @@ usage() {
 ACTION="$1"
 
 KVS_ARN="$(aws cloudformation describe-stacks \
-  "${REGION_ARGS[@]}" \
+  ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
   --stack-name "$STACK_NAME" \
   --query "Stacks[0].Outputs[?OutputKey=='AuthKeyValueStoreArn'].OutputValue" \
   --output text)"
