@@ -1,0 +1,364 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Private static hosting for Mothership GM on S3 and CloudFront with
+  SHA-256 KeyValueStore HTTP Basic Auth and GitHub Actions OIDC deployment -
+  near-$0/mo hosting with revocable guest demo credentials
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: S3 private origin -> CloudFront OAC + JS 2.0 SHA-256 Basic Auth fn (KVS) + CSP policy <- GitHub Actions OIDC deploy role
+    must:
+      - fail closed (401) when KVS has no owner_auth_sha256 or digest mismatches
+      - no secrets in template, fn code, or git; only SHA-256 auth digests live in KVS
+      - S3 stays private; only CloudFront OAC via aws:SourceArn & aws:SourceAccount can read
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: jmindek/mothership-gm
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+    Description: GitHub repository (owner/name) allowed to deploy via OIDC.
+  DeployBranch:
+    Type: String
+    Default: main
+    AllowedPattern: '^[A-Za-z0-9._/-]+$'
+    Description: Git branch authorized to assume the GitHub Actions deploy role.
+  ExistingGitHubOIDCProviderArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(|arn:aws[a-z-]*:iam::[0-9]{12}:oidc-provider/token\.actions\.githubusercontent\.com)$'
+    Description: >-
+      Optional ARN of an existing GitHub OIDC provider in this account. Leave
+      blank to create one in this stack.
+
+Conditions:
+  CreateOIDCProvider: !Equals [!Ref ExistingGitHubOIDCProviderArn, '']
+
+Resources:
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: hosts Vite dist/ bundle behind CloudFront OAC; 30d noncurrent expiry keeps storage near $0
+        must:
+          - keep PublicAccessBlock all-true & SSE enabled
+          - keep Retain policies so stack replacement never orphans or wipes assets unexpectedly
+        mutable: change-with-constraints
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: SigV4 OAC replaces legacy OAI so S3 stays private without public bucket policy
+        must:
+          - SigningBehavior must stay always for private S3 origin
+        mutable: review-required
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-s3-oac'
+        Description: !Sub 'Origin Access Control for ${AWS::StackName} private S3 bucket'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  AuthKeyValueStore:
+    Type: AWS::CloudFront::KeyValueStore
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: stores SHA-256 hashes of owner_auth & optional demo_auth outside template/git for instant rotation or demo revocation at near-$0 cost
+        must:
+          - never hardcode credentials in CFN; store only SHA-256 hex digests via aws cloudfront-keyvaluestore
+        mutable: review-required
+    Properties:
+      Name: !Sub '${AWS::StackName}-auth-kvs'
+      Comment: Stores SHA-256 digests of owner_auth and optional demo_auth Basic Auth headers
+
+  BasicAuthFunction:
+    Type: AWS::CloudFront::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: viewer-request edge gate runs before CloudFront cache lookup so cached assets stay private; compares SHA-256 digests against owner_auth_sha256 and revocable demo_auth_sha256
+        must:
+          - runtime >= cloudfront-js-2.0 required for cf.kvs() & crypto.createHash('sha256')
+          - must remain fail-closed (401) if KVS keys are missing or lookup throws
+        mutable: review-required
+    Properties:
+      Name: !Sub '${AWS::StackName}-basic-auth'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Enforces HTTP Basic Auth via SHA-256 digest lookup in CloudFront KeyValueStore (fail-closed)
+        Runtime: cloudfront-js-2.0
+        KeyValueStoreAssociations:
+          - KeyValueStoreARN: !GetAtt AuthKeyValueStore.Arn
+      FunctionCode: |
+        import cf from 'cloudfront';
+        import crypto from 'crypto';
+
+        const kvs = cf.kvs();
+
+        async function getKey(key) {
+          try {
+            return await kvs.get(key);
+          } catch (err) {
+            return null;
+          }
+        }
+
+        function safeEqualHex64(a, b) {
+          if (typeof a !== 'string' || typeof b !== 'string' || a.length !== 64 || b.length !== 64) {
+            return false;
+          }
+          let diff = 0;
+          for (let i = 0; i < 64; i++) {
+            diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+          }
+          return diff === 0;
+        }
+
+        async function handler(event) {
+          const request = event.request;
+          const authHeader =
+            request.headers && request.headers.authorization
+              ? request.headers.authorization.value
+              : '';
+
+          if (authHeader) {
+            const digest = crypto.createHash('sha256').update(authHeader).digest('hex');
+            const ownerHash = await getKey('owner_auth_sha256');
+            if (safeEqualHex64(digest, ownerHash)) {
+              return request;
+            }
+            const demoHash = await getKey('demo_auth_sha256');
+            if (safeEqualHex64(digest, demoHash)) {
+              return request;
+            }
+          }
+
+          return {
+            statusCode: 401,
+            statusDescription: 'Unauthorized',
+            headers: {
+              'www-authenticate': { value: 'Basic realm="Mothership GM"' },
+              'cache-control': { value: 'no-store' },
+            },
+          };
+        }
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: custom policy adds CSP on top of standard HSTS/X-Frame-Options/nosniff/Referrer-Policy at $0 cost; allows bundled pdf.worker.mjs, Google Fonts, React inline styles, and user-configured LLM endpoints
+        must:
+          - keep object-src 'none', frame-ancestors 'none', script-src 'self', worker-src 'self'
+          - keep IncludeSubdomains/Preload false while using shared cloudfront.net domain
+        mutable: change-with-constraints
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-security-headers'
+        Comment: Strict security headers with Content-Security-Policy for Mothership GM SPA
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: >-
+              default-src 'self';
+              script-src 'self';
+              worker-src 'self';
+              style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+              font-src 'self' https://fonts.gstatic.com;
+              img-src 'self' data: blob:;
+              connect-src 'self' https: http://localhost:* http://127.0.0.1:*;
+              object-src 'none';
+              base-uri 'self';
+              frame-ancestors 'none';
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: false
+            Preload: false
+            Override: true
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: HTTPS CDN within CloudFront free tier (PriceClass_100); attaches managed CachingOptimized and custom SecurityHeadersPolicy
+        must:
+          - keep BasicAuthFunction on viewer-request so every request authorizes before cache
+          - keep ViewerProtocolPolicy redirect-to-https so Basic Auth credentials never travel over plain HTTP
+        mutable: change-with-constraints
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} private static site'
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          # AWS Managed CachingOptimized
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt BasicAuthFunction.FunctionARN
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enforces HTTPS-only access and restricts S3 reads strictly to this CloudFront distribution via OAC
+        must:
+          - keep aws:SecureTransport deny
+          - keep aws:SourceArn and aws:SourceAccount scoped to this Distribution and Account (confused-deputy protection)
+        mutable: review-required
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt SiteBucket.Arn
+              - !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOIDCProvider
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enables keyless GitHub Actions auth via short-lived STS tokens instead of static IAM user keys
+        must:
+          - only one provider per URL allowed per AWS account; pass ExistingGitHubOIDCProviderArn if one already exists
+        mutable: must-never-change
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege deploy role assumed by GitHub Actions on DeployBranch pushes only
+        must:
+          - trust policy sub must stay pinned to exact GitHubRepo + DeployBranch (no wildcards)
+          - permissions limited strictly to SiteBucket sync & Distribution invalidation
+        mutable: review-required
+    Properties:
+      Description: !Sub 'GitHub Actions OIDC deploy role for ${GitHubRepo} (${DeployBranch})'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateOIDCProvider
+                - !Ref GitHubOIDCProvider
+                - !Ref ExistingGitHubOIDCProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepo}:ref:refs/heads/${DeployBranch}'
+      Policies:
+        - PolicyName: DeployStaticSite
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListSiteBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt SiteBucket.Arn
+              - Sid: SyncSiteObjects
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub '${SiteBucket.Arn}/*'
+              - Sid: InvalidateCloudFrontCache
+                Effect: Allow
+                Action:
+                  - cloudfront:CreateInvalidation
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+Outputs:
+  CloudFrontUrl:
+    Description: Private HTTPS URL for Mothership GM (protected by SHA-256 Basic Auth)
+    Value: !Sub 'https://${Distribution.DomainName}'
+  DistributionId:
+    Description: CloudFront Distribution ID (set as GitHub repo variable CLOUDFRONT_DISTRIBUTION_ID)
+    Value: !Ref Distribution
+  SiteBucketName:
+    Description: Private S3 bucket name (set as GitHub repo variable S3_BUCKET_NAME)
+    Value: !Ref SiteBucket
+  AuthKeyValueStoreArn:
+    Description: CloudFront KeyValueStore ARN for owner_auth_sha256 and demo_auth_sha256 digests
+    Value: !GetAtt AuthKeyValueStore.Arn
+  GitHubDeployRoleArn:
+    Description: IAM role ARN for GitHub Actions OIDC (set as GitHub repo variable AWS_DEPLOY_ROLE_ARN)
+    Value: !GetAtt GitHubDeployRole.Arn

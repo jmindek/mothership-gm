@@ -28,7 +28,7 @@ const DEFAULT_CONFIG: Partial<LLMConfig> = {
 export const DEFAULT_LITELLM_CONFIG: LLMConfig = {
   baseUrl: 'http://localhost:4000',
   model: 'qwen-35b-hifi',
-  apiKey: 'sk-555-event-horizon',
+  apiKey: '',
   temperature: 0.7,
   maxTokens: 2048,
 };
