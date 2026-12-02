@@ -38,10 +38,18 @@ if [[ -z "$DIST_ID" || "$DIST_ID" == "None" ]]; then
 fi
 
 print_status() {
-  aws cloudfront get-distribution \
-    --id "$DIST_ID" \
-    --query '{DistributionId: Distribution.Id, Url: join(``, [`https://`, Distribution.DomainName]), Enabled: Distribution.DistributionConfig.Enabled, Status: Distribution.Status}' \
-    --output table
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # Omit CloudFront hostname and distribution ID from public GitHub Actions logs
+    aws cloudfront get-distribution \
+      --id "$DIST_ID" \
+      --query '{Enabled: Distribution.DistributionConfig.Enabled, Status: Distribution.Status}' \
+      --output table
+  else
+    aws cloudfront get-distribution \
+      --id "$DIST_ID" \
+      --query '{DistributionId: Distribution.Id, Url: join(``, [`https://`, Distribution.DomainName]), Enabled: Distribution.DistributionConfig.Enabled, Status: Distribution.Status}' \
+      --output table
+  fi
 }
 
 set_enabled() {

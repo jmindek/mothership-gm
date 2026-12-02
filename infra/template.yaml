@@ -595,16 +595,16 @@ Outputs:
     Description: Private HTTPS URL for Mothership GM (protected by SHA-256 Basic Auth)
     Value: !Sub 'https://${Distribution.DomainName}'
   DistributionId:
-    Description: CloudFront Distribution ID (set as GitHub repo variable CLOUDFRONT_DISTRIBUTION_ID)
+    Description: CloudFront Distribution ID (set as GitHub repo secret CLOUDFRONT_DISTRIBUTION_ID)
     Value: !Ref Distribution
   SiteBucketName:
-    Description: Private S3 bucket name (set as GitHub repo variable S3_BUCKET_NAME)
+    Description: Private S3 bucket name (set as GitHub repo secret S3_BUCKET_NAME)
     Value: !Ref SiteBucket
   AuthKeyValueStoreArn:
     Description: CloudFront KeyValueStore ARN for owner_auth_sha256 and demo_auth_sha256 digests
     Value: !GetAtt AuthKeyValueStore.Arn
   GitHubDeployRoleArn:
-    Description: IAM role ARN for GitHub Actions OIDC (set as GitHub repo variable AWS_DEPLOY_ROLE_ARN)
+    Description: IAM role ARN for GitHub Actions OIDC (set as GitHub repo secret AWS_DEPLOY_ROLE_ARN)
     Value: !GetAtt GitHubDeployRole.Arn
   LlmSsmPrefix:
     Description: SSM Parameter Store prefix for server-side LLM configuration (base-url, model, api-key)
