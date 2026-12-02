@@ -9,9 +9,9 @@ on:
         default: status
         type: choice
         options:
-          - status
-          - off
-          - on
+          - "status"
+          - "off"
+          - "on"
 
 permissions: {}
 
