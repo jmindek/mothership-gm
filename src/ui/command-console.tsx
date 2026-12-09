@@ -14,6 +14,10 @@ interface CommandConsoleProps {
   isProcessing: boolean;
   onAction: (action: string) => void;
   onSave: () => void;
+  onCloudSync?: () => void;
+  driveConfigured?: boolean;
+  driveConnected?: boolean;
+  driveSyncing?: boolean;
   onExport: () => void;
   onRepair: (system: ShipSystemName) => void;
   onUpdateCrewStress: (crewId: string, delta: number) => void;
@@ -27,6 +31,10 @@ export function CommandConsole({
   isProcessing,
   onAction,
   onSave,
+  onCloudSync,
+  driveConfigured,
+  driveConnected,
+  driveSyncing,
   onExport,
   onRepair,
   onUpdateCrewStress,
@@ -164,6 +172,22 @@ export function CommandConsole({
           >
             {saveToast ? 'SAVED!' : 'QUICK SAVE'}
           </button>
+
+          {driveConfigured && onCloudSync && (
+            <button
+              onClick={onCloudSync}
+              disabled={driveSyncing}
+              className={`mosh-btn ${driveConnected ? 'mosh-btn-cyan' : ''}`}
+              style={{ padding: '6px 10px', fontSize: '11px' }}
+              title={
+                driveConnected
+                  ? 'Sync expedition telemetry to Google Drive'
+                  : 'Connect Google Drive and sync expedition telemetry'
+              }
+            >
+              {driveSyncing ? 'SYNCING...' : driveConnected ? 'GDRIVE ↑' : 'LINK GDRIVE'}
+            </button>
+          )}
 
           <button
             onClick={onExport}
@@ -582,6 +606,12 @@ export function CommandConsole({
                     <div style={{ fontSize: '11px', color: 'var(--mosh-green)' }}>
                       &bull; Indexed Module Source: {Math.round(game.adventure.sourceText.length / 1024)} KB
                     </div>
+                    {game.adventure.source && (
+                      <div style={{ fontSize: '10px', color: 'var(--mosh-cyan)', marginTop: '2px' }}>
+                        &bull; Provenance: {game.adventure.source.provider === 'gdrive' ? 'Google Drive' : 'Local PDF'} ·{' '}
+                        {game.adventure.source.pageCount}p · {game.adventure.source.sha256.slice(0, 10)}
+                      </div>
+                    )}
                     <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '4px' }}>
                       The AI Warden references this full module text when narrating rooms, traps, secrets, and monsters.
                     </div>

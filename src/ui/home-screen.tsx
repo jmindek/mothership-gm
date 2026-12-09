@@ -1,21 +1,93 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import type { SavedGameSummary } from '../core/session';
+import { useGDrive } from './gdrive-context';
+
+export interface UnifiedSaveEntry {
+  id: string;
+  title: string;
+  shipName: string;
+  adventureTitle: string;
+  crewCount: number;
+  timestamp: number;
+  hasLocal: boolean;
+  localTimestamp?: number;
+  cloudFileId?: string;
+  cloudTimestamp?: number;
+  storageStatus: 'local' | 'cloud' | 'synced';
+}
 
 interface HomeScreenProps {
   onStartNewGame: () => void;
-  onContinueGame: (saveId: string) => void;
-  onDeleteGame: (saveId: string) => void;
+  onContinueGame: (save: UnifiedSaveEntry) => void;
+  onSyncSaveToDrive: (gameId: string) => void;
+  onDeleteGame: (save: UnifiedSaveEntry) => void;
   onOpenConfig: () => void;
   savedGames: SavedGameSummary[];
+  resumingSaveId?: string | null;
 }
 
 export function HomeScreen({
   onStartNewGame,
   onContinueGame,
+  onSyncSaveToDrive,
   onDeleteGame,
   onOpenConfig,
   savedGames,
+  resumingSaveId,
 }: HomeScreenProps) {
+  const gdrive = useGDrive();
+
+  const unifiedSaves = useMemo<UnifiedSaveEntry[]>(() => {
+    const byId = new Map<string, UnifiedSaveEntry>();
+
+    for (const local of savedGames) {
+      byId.set(local.id, {
+        id: local.id,
+        title: local.title,
+        shipName: local.shipName,
+        adventureTitle: local.adventureTitle,
+        crewCount: local.crewCount,
+        timestamp: local.timestamp,
+        hasLocal: true,
+        localTimestamp: local.timestamp,
+        storageStatus: 'local',
+      });
+    }
+
+    for (const cloud of gdrive.cloudSaves) {
+      const existing = byId.get(cloud.gameId);
+      if (existing) {
+        const cloudIsNewer = cloud.timestamp > existing.timestamp;
+        byId.set(cloud.gameId, {
+          ...existing,
+          title: cloudIsNewer ? cloud.title : existing.title,
+          shipName: cloudIsNewer ? cloud.shipName : existing.shipName,
+          adventureTitle: cloudIsNewer ? cloud.adventureTitle : existing.adventureTitle,
+          crewCount: cloudIsNewer ? cloud.crewCount : existing.crewCount,
+          timestamp: Math.max(existing.timestamp, cloud.timestamp),
+          cloudFileId: cloud.fileId,
+          cloudTimestamp: cloud.timestamp,
+          storageStatus: 'synced',
+        });
+      } else {
+        byId.set(cloud.gameId, {
+          id: cloud.gameId,
+          title: cloud.title,
+          shipName: cloud.shipName,
+          adventureTitle: cloud.adventureTitle,
+          crewCount: cloud.crewCount,
+          timestamp: cloud.timestamp,
+          hasLocal: false,
+          cloudFileId: cloud.fileId,
+          cloudTimestamp: cloud.timestamp,
+          storageStatus: 'cloud',
+        });
+      }
+    }
+
+    return Array.from(byId.values()).sort((a, b) => b.timestamp - a.timestamp);
+  }, [savedGames, gdrive.cloudSaves]);
+
   const formatDate = (timestamp: number) => {
     try {
       const d = new Date(timestamp);
@@ -54,7 +126,7 @@ export function HomeScreen({
           </p>
 
           <p style={styles.intro}>
-            Tactical mission control & AI game master interface for Mothership sci-fi horror RPG.
+            Tactical mission control &amp; AI game master interface for Mothership sci-fi horror RPG.
             Deploy crews, process PDF adventure modules, manage psychological stress, and confront the void.
           </p>
         </header>
@@ -72,17 +144,17 @@ export function HomeScreen({
               <h2 style={styles.cardTitle}>INITIATE NEW MISSION</h2>
               <p style={styles.cardDesc}>
                 Assemble a survivor squad, establish ship manifest, and supply your Mothership
-                adventure module as a PDF.
+                adventure module from local disk or Google Drive.
               </p>
 
               <div style={styles.specsList}>
                 <div style={styles.specItem}>
                   <span style={styles.specLabel}>ENGINE:</span>
-                  <span style={styles.specVal}>Mothership 1e Panic & Stat Core</span>
+                  <span style={styles.specVal}>Mothership 1e Panic &amp; Stat Core</span>
                 </div>
                 <div style={styles.specItem}>
                   <span style={styles.specLabel}>MODULE:</span>
-                  <span style={styles.specVal}>PDF Dossier Extraction</span>
+                  <span style={styles.specVal}>Local PDF or Google Drive Picker</span>
                 </div>
                 <div style={styles.specItem}>
                   <span style={styles.specLabel}>ROSTER:</span>
@@ -106,70 +178,174 @@ export function HomeScreen({
           <section style={styles.cardSecondary}>
             <div style={styles.cardHeader}>
               <span className="mosh-tag mosh-tag-cyan">[ LOGS ]</span>
-              <span style={styles.cardHeaderTitle}>SAVED EXPEDITIONS ({savedGames.length})</span>
+              <span style={styles.cardHeaderTitle}>SAVED EXPEDITIONS ({unifiedSaves.length})</span>
+              {gdrive.configured && (
+                <div style={{ marginLeft: 'auto', display: 'flex', gap: '6px', alignItems: 'center' }}>
+                  {gdrive.connected ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={gdrive.syncing}
+                        onClick={() => gdrive.refreshCloudSaves()}
+                        className="mosh-btn"
+                        style={{ padding: '3px 8px', fontSize: '9px' }}
+                        title="Refresh saves from Google Drive"
+                      >
+                        {gdrive.syncing ? 'SYNCING...' : 'SYNC ↻'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={gdrive.busy}
+                        onClick={() => gdrive.disconnect()}
+                        className="mosh-btn"
+                        style={{ padding: '3px 8px', fontSize: '9px', color: 'var(--text-muted)' }}
+                        title="Disconnect Google Drive"
+                      >
+                        UNLINK
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={gdrive.busy}
+                      onClick={() => gdrive.connect('')}
+                      className="mosh-btn mosh-btn-cyan"
+                      style={{ padding: '3px 8px', fontSize: '9px' }}
+                    >
+                      {gdrive.busy ? 'LINKING...' : 'CONNECT GDRIVE'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div style={styles.cardBody}>
               <h2 style={styles.cardTitle}>CONTINUE GAME</h2>
               <p style={styles.cardDesc}>
-                Resume an existing expedition with your current ship telemetry, crew psychological records,
-                and mission history.
+                Resume an existing expedition from browser storage or your linked Google Drive
+                (<code>Mothership GM/saves/</code>).
               </p>
 
-              {savedGames.length === 0 ? (
+              {gdrive.connected && (
+                <div style={styles.driveStatusStrip}>
+                  <span className="mosh-led-green mosh-led-blink" />
+                  <span>
+                    GDRIVE LINKED: {gdrive.userProfile?.emailAddress || 'Active Session'} ({gdrive.cloudSaves.length} cloud)
+                  </span>
+                </div>
+              )}
+
+              {gdrive.error && (
+                <div style={styles.driveErrorStrip}>
+                  <span className="mosh-tag mosh-tag-red" style={{ fontSize: '9px' }}>GDRIVE</span>
+                  <span>{gdrive.error}</span>
+                </div>
+              )}
+
+              {unifiedSaves.length === 0 ? (
                 <div style={styles.emptySaves}>
                   <p style={{ color: 'var(--text-muted)', marginBottom: '8px' }}>
                     // NO STORED TELEMETRY DETECTED //
                   </p>
                   <p style={{ fontSize: '11px', color: 'var(--text-dim)' }}>
-                    Start a new mission and upload a module PDF to begin your first campaign log.
+                    Start a new mission or connect Google Drive to restore cloud campaign logs.
                   </p>
                 </div>
               ) : (
                 <div style={styles.savesList}>
-                  {savedGames.map((save) => (
-                    <div key={save.id} style={styles.saveItem}>
-                      <div style={styles.saveItemHeader}>
-                        <div>
-                          <div style={styles.saveShipName}>
-                            {save.shipName || 'Unknown Vessel'}
+                  {unifiedSaves.map((save) => {
+                    const needsCloudPush =
+                      gdrive.connected &&
+                      save.hasLocal &&
+                      (!save.cloudFileId ||
+                        (save.localTimestamp !== undefined &&
+                          save.cloudTimestamp !== undefined &&
+                          save.localTimestamp > save.cloudTimestamp + 1000));
+                    const isLoadingThis = resumingSaveId === save.id;
+
+                    return (
+                      <div key={save.id} style={styles.saveItem}>
+                        <div style={styles.saveItemHeader}>
+                          <div>
+                            <div style={styles.saveShipName}>
+                              {save.shipName || 'Unknown Vessel'}
+                            </div>
+                            <div style={styles.saveAdventureTitle}>
+                              MODULE: {save.adventureTitle}
+                            </div>
                           </div>
-                          <div style={styles.saveAdventureTitle}>
-                            MODULE: {save.adventureTitle}
+                          <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                            <span
+                              className={`mosh-tag ${
+                                save.storageStatus === 'synced'
+                                  ? 'mosh-tag-green'
+                                  : save.storageStatus === 'cloud'
+                                  ? 'mosh-tag-cyan'
+                                  : 'mosh-tag-muted'
+                              }`}
+                              style={{ fontSize: '9px' }}
+                            >
+                              {save.storageStatus === 'synced'
+                                ? 'SYNCED'
+                                : save.storageStatus === 'cloud'
+                                ? 'GDRIVE'
+                                : 'LOCAL'}
+                            </span>
+                            <span className="mosh-tag mosh-tag-muted" style={{ fontSize: '9px' }}>
+                              {save.crewCount} CREW
+                            </span>
                           </div>
                         </div>
-                        <span className="mosh-tag mosh-tag-muted">
-                          {save.crewCount} CREW ACTIVE
-                        </span>
-                      </div>
 
-                      <div style={styles.saveDate}>
-                        LOGGED: {formatDate(save.timestamp)}
-                      </div>
+                        <div style={styles.saveDate}>
+                          LOGGED: {formatDate(save.timestamp)}
+                        </div>
 
-                      <div style={styles.saveActionRow}>
-                        <button
-                          onClick={() => onContinueGame(save.id)}
-                          className="mosh-btn mosh-btn-cyan"
-                          style={{ flex: 1, padding: '8px 12px', fontSize: '11px' }}
-                        >
-                          RESUME EXPEDITION &rarr;
-                        </button>
-                        <button
-                          onClick={() => {
-                            if (window.confirm(`Purge telemetry for "${save.shipName}"?`)) {
-                              onDeleteGame(save.id);
-                            }
-                          }}
-                          className="mosh-btn mosh-btn-danger"
-                          style={{ padding: '8px 12px', fontSize: '11px' }}
-                          title="Purge save data"
-                        >
-                          PURGE
-                        </button>
+                        <div style={styles.saveActionRow}>
+                          <button
+                            disabled={Boolean(resumingSaveId)}
+                            onClick={() => onContinueGame(save)}
+                            className="mosh-btn mosh-btn-cyan"
+                            style={{ flex: 1, padding: '8px 12px', fontSize: '11px' }}
+                          >
+                            {isLoadingThis ? 'DOWNLOADING TELEMETRY...' : 'RESUME EXPEDITION →'}
+                          </button>
+
+                          {needsCloudPush && (
+                            <button
+                              disabled={gdrive.syncing}
+                              onClick={() => onSyncSaveToDrive(save.id)}
+                              className="mosh-btn"
+                              style={{ padding: '8px 10px', fontSize: '11px' }}
+                              title="Sync this local save to Google Drive"
+                            >
+                              SYNC ↑
+                            </button>
+                          )}
+
+                          <button
+                            disabled={Boolean(resumingSaveId) || gdrive.syncing}
+                            onClick={() => {
+                              const scopeText =
+                                save.storageStatus === 'synced'
+                                  ? 'local storage AND Google Drive'
+                                  : save.storageStatus === 'cloud'
+                                  ? 'Google Drive'
+                                  : 'local storage';
+                              if (window.confirm(`Purge telemetry for "${save.shipName}" from ${scopeText}?`)) {
+                                onDeleteGame(save);
+                              }
+                            }}
+                            className="mosh-btn mosh-btn-danger"
+                            style={{ padding: '8px 12px', fontSize: '11px' }}
+                            title="Purge save data"
+                          >
+                            PURGE
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -186,6 +362,14 @@ export function HomeScreen({
           </div>
 
           <div style={styles.footerRight}>
+            {gdrive.configured && (
+              <span
+                className={`mosh-tag ${gdrive.connected ? 'mosh-tag-green' : 'mosh-tag-muted'}`}
+                style={{ fontSize: '10px' }}
+              >
+                {gdrive.connected ? 'GDRIVE: LINKED' : 'GDRIVE: STANDBY'}
+              </span>
+            )}
             <button
               onClick={onOpenConfig}
               className="mosh-btn"
@@ -338,6 +522,26 @@ const styles: Record<string, React.CSSProperties> = {
     textAlign: 'center',
     backgroundColor: 'var(--bg-inset)',
     border: '1px dashed var(--border-subtle)',
+  },
+  driveStatusStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '6px 10px',
+    backgroundColor: 'rgba(16, 232, 133, 0.08)',
+    border: '1px solid var(--mosh-green)',
+    fontSize: '10px',
+    color: 'var(--mosh-green)',
+  },
+  driveErrorStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '6px 10px',
+    backgroundColor: 'rgba(255, 42, 42, 0.12)',
+    border: '1px solid var(--mosh-red)',
+    fontSize: '10px',
+    color: 'var(--mosh-red)',
   },
   savesList: {
     display: 'flex',

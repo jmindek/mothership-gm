@@ -142,6 +142,15 @@ export interface StandaloneScenario {
   description: string;
 }
 
+export interface AdventureSource {
+  provider: 'local' | 'gdrive';
+  fileId?: string;
+  fileName: string;
+  modifiedTime?: string;
+  sha256: string;
+  pageCount: number;
+}
+
 export interface Adventure {
   id: string;
   title: string;
@@ -152,6 +161,8 @@ export interface Adventure {
   acts: Act[];
   /** Full source text (e.g. a loaded module PDF). GM-only reference — never shown to players. */
   sourceText?: string;
+  /** Stable provenance metadata (file hash & source ref) for Drive sync and future Mission RAG indexing. */
+  source?: AdventureSource;
   /** Present only if the module contains distinct, unconnected / standalone scenarios */
   standaloneScenarios?: StandaloneScenario[];
   selectedScenarioId?: string;

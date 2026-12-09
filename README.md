@@ -68,7 +68,30 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
   - Integrated Tactical Dice Tray: d100 Stat checks (with double-digit criticals) and 2d6.
   - Ship system integrity gauges and damage telemetry.
 - **Warden Tactical Terminal**: Encrypted narrative communications log with ambient styling, quick tactical prompt chips, and instant manual quick-saving to local storage.
-- **Save Management**: Resume past expeditions with restored crew vitals, adventure progress, and dialogue logs.
+- **Save Management**: Resume past expeditions with restored crew vitals, adventure progress, and dialogue logs—stored locally or synced to your own Google Drive (`Mothership GM/saves/`).
+- **Google Drive OAuth 2.0 (Optional)**: Pick Mothership PDF modules directly from Google Drive via Google Picker and sync campaign saves across devices using least-privilege `drive.file` scope (tokens held in memory only).
+
+---
+
+## Optional: Google Drive OAuth 2.0 Setup
+
+Google Drive access uses **Google Identity Services (GIS)** + **Google Picker** under the non-sensitive `drive.file` scope (the app can only read PDFs you explicitly select and saves it creates).
+
+### 1. Google Cloud Console
+1. Create or select a Google Cloud project and enable **Google Drive API** and **Google Picker API**.
+2. Configure **OAuth consent screen**:
+   - User Type: **External**, Publishing Status: **Testing** (personal allowlist, up to 100 test users).
+   - Add scope: `https://www.googleapis.com/auth/drive.file`.
+   - Add your Gmail address under **Test users**.
+3. Create an **OAuth 2.0 Client ID** (*Web application*):
+   - **Authorized JavaScript origins**: `http://localhost:5173` and `https://<your-cloudfront-domain>` (Google rejects IP literals like `127.0.0.1`).
+4. Create an **API Key** for Google Picker:
+   - **Application restrictions**: Websites (HTTP referrers) matching the same two origins.
+   - **API restrictions**: Restrict key strictly to **Google Picker API**.
+
+### 2. Local Development & Production Deploys
+- **Local**: Copy `.env.example` to `.env.local` (gitignored) and populate `VITE_GOOGLE_CLIENT_ID` and `VITE_GOOGLE_API_KEY`.
+- **AWS Production**: Add `VITE_GOOGLE_CLIENT_ID` and `VITE_GOOGLE_API_KEY` as GitHub Repository Secrets (injected at build time by `.github/workflows/deploy.yml`), and deploy the updated `infra/template.yaml` CloudFront CSP policy.
 
 ---
 

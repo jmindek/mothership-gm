@@ -27,19 +27,92 @@ export function createNewGame(
 
 // ─── Save / Load ─────────────────────────────────────────────────────────────
 
-/**
- * Save game state to localStorage.
- */
-export function saveGame(game: GameState): void {
-  const save: SaveState = {
+export function createSaveState(game: GameState): SaveState {
+  return {
     version: SAVE_VERSION,
     timestamp: Date.now(),
     game,
   };
+}
 
+/**
+ * Validate untrusted JSON (clipboard import or Google Drive download) before
+ * hydrating into application state.
+ */
+export function validateSaveState(raw: unknown): SaveState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<SaveState>;
+  if (typeof candidate.version !== 'string' || !candidate.version.trim()) return null;
+  if (typeof candidate.timestamp !== 'number' || !Number.isFinite(candidate.timestamp)) return null;
+
+  const game = candidate.game as Partial<GameState> | undefined;
+  if (!game || typeof game !== 'object') return null;
+  if (typeof game.id !== 'string' || !game.id.trim()) return null;
+  if (!Array.isArray(game.crew)) return null;
+  if (!game.ship || typeof game.ship !== 'object' || typeof game.ship.name !== 'string') return null;
+  if (!game.adventureProgress || typeof game.adventureProgress !== 'object') return null;
+  if (!Array.isArray(game.playerActions)) return null;
+
+  return {
+    version: candidate.version,
+    timestamp: candidate.timestamp,
+    game: game as GameState,
+  };
+}
+
+function persistSavedGames(saves: Record<string, SaveState>): { saved: boolean; quotaExceeded: boolean } {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(saves));
+    return { saved: true, quotaExceeded: false };
+  } catch (err) {
+    const isQuota =
+      err instanceof Error &&
+      (err.name === 'QuotaExceededError' ||
+        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        err.message.toLowerCase().includes('quota'));
+    if (isQuota) {
+      console.warn('localStorage quota exceeded while saving expedition telemetry.');
+      return { saved: false, quotaExceeded: true };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Save game state to localStorage. Returns false if localStorage quota was exceeded
+ * (caller can still sync to Google Drive).
+ */
+export function saveGame(game: GameState): boolean {
+  const save = createSaveState(game);
   const existing = getSavedGames();
   existing[game.id] = save;
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(existing));
+  return persistSavedGames(existing).saved;
+}
+
+/**
+ * Load raw SaveState (including timestamp/version) from localStorage by game ID.
+ */
+export function getSaveState(gameId: string): SaveState | null {
+  const existing = getSavedGames();
+  return existing[gameId] || null;
+}
+
+/**
+ * Merge a validated SaveState (e.g. downloaded from Google Drive) into localStorage.
+ * Preserves a newer local copy unless forceOverwrite is true.
+ */
+export function upsertSaveState(
+  save: SaveState,
+  options: { forceOverwrite?: boolean } = {},
+): { saved: boolean; quotaExceeded: boolean; keptNewerLocal: boolean } {
+  const existing = getSavedGames();
+  const current = existing[save.game.id];
+  if (!options.forceOverwrite && current && current.timestamp > save.timestamp) {
+    return { saved: false, quotaExceeded: false, keptNewerLocal: true };
+  }
+  existing[save.game.id] = save;
+  const result = persistSavedGames(existing);
+  return { ...result, keptNewerLocal: false };
 }
 
 /**
@@ -66,14 +139,16 @@ export interface SavedGameSummary {
  */
 export function listSavedGames(): SavedGameSummary[] {
   const existing = getSavedGames();
-  return Object.entries(existing).map(([id, save]) => ({
-    id,
-    title: save.game.adventure?.title || save.game.ship.name,
-    shipName: save.game.ship.name,
-    adventureTitle: save.game.adventure?.title || 'Unknown Sector',
-    crewCount: save.game.crew.length,
-    timestamp: save.timestamp,
-  }));
+  return Object.entries(existing)
+    .map(([id, save]) => ({
+      id,
+      title: save.game.adventure?.title || save.game.ship.name,
+      shipName: save.game.ship.name,
+      adventureTitle: save.game.adventure?.title || 'Unknown Sector',
+      crewCount: save.game.crew.length,
+      timestamp: save.timestamp,
+    }))
+    .sort((a, b) => b.timestamp - a.timestamp);
 }
 
 /**
@@ -82,19 +157,14 @@ export function listSavedGames(): SavedGameSummary[] {
 export function deleteSave(gameId: string): void {
   const existing = getSavedGames();
   delete existing[gameId];
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(existing));
+  persistSavedGames(existing);
 }
 
 /**
  * Export game state as JSON string (for sharing/backup).
  */
 export function exportGame(game: GameState): string {
-  const save: SaveState = {
-    version: SAVE_VERSION,
-    timestamp: Date.now(),
-    game,
-  };
-  return JSON.stringify(save, null, 2);
+  return JSON.stringify(createSaveState(game), null, 2);
 }
 
 /**
@@ -102,7 +172,9 @@ export function exportGame(game: GameState): string {
  */
 export function importGame(json: string): GameState | null {
   try {
-    const save: SaveState = JSON.parse(json);
+    const parsed = JSON.parse(json);
+    const save = validateSaveState(parsed);
+    if (!save) return null;
     if (save.version !== SAVE_VERSION) {
       console.warn(`Save version ${save.version} does not match current ${SAVE_VERSION}`);
     }
