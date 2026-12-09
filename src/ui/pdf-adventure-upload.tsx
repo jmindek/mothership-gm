@@ -1,12 +1,8 @@
 import React, { useState, useRef } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
-import { extractAdventureFromPdf } from '../adventures/loader';
+import { parsePdfAdventure } from '../adventures/pdf-parser';
 import { PREGEN_CREW, generateQuickCrewSquad } from '../core/crew-generator';
+import { useGDrive } from './gdrive-context';
 import type { Adventure, CrewMember } from '../types';
-
-// Ensure worker is configured locally
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
 interface PdfAdventureUploadProps {
   onComplete: (adventure: Adventure, shipName: string, crew: CrewMember[]) => void;
@@ -14,8 +10,11 @@ interface PdfAdventureUploadProps {
 }
 
 export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadProps) {
+  const gdrive = useGDrive();
   const [loading, setLoading] = useState(false);
+  const [loadingStage, setLoadingStage] = useState<string>('ANALYZING MISSION DOSSIER...');
   const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
+  const [parsedPageCount, setParsedPageCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [extractedAdventure, setExtractedAdventure] = useState<Adventure | null>(null);
   const [shipName, setShipName] = useState('USC Nostromo');
@@ -43,6 +42,21 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
     });
   };
 
+  const processBuffer = async (
+    buffer: ArrayBuffer,
+    meta: { provider: 'local' | 'gdrive'; fileName: string; fileId?: string; modifiedTime?: string },
+  ) => {
+    setLoadingStage('EXTRACTING MISSION PAGES...');
+    const { adventure, pageCount } = await parsePdfAdventure(buffer, meta, (prog) => {
+      setProgress(prog);
+    });
+    setParsedPageCount(pageCount);
+    setExtractedAdventure(adventure);
+    if (adventure.standaloneScenarios && adventure.standaloneScenarios.length > 0) {
+      setSelectedScenarioId(adventure.standaloneScenarios[0].id);
+    }
+  };
+
   const processFile = async (file: File) => {
     if (!file.name.toLowerCase().endsWith('.pdf')) {
       setError('Invalid file format. Please provide an authentic Mothership PDF module.');
@@ -50,34 +64,44 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
     }
 
     setLoading(true);
+    setLoadingStage('ANALYZING LOCAL PDF DOSSIER...');
     setError(null);
     setProgress(null);
 
     try {
       const buffer = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
-      const totalPages = pdf.numPages;
-
-      let fullText = '';
-      for (let i = 1; i <= totalPages; i++) {
-        setProgress({ current: i, total: totalPages });
-        const page = await pdf.getPage(i);
-        const textContent = await page.getTextContent();
-        const pageText = textContent.items
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          .map((item: any) => item.str)
-          .join(' ');
-        fullText += `\n--- [PAGE ${i}] ---\n` + pageText;
-      }
-
-      const adventure = extractAdventureFromPdf(fullText, file.name, totalPages);
-      setExtractedAdventure(adventure);
-      if (adventure.standaloneScenarios && adventure.standaloneScenarios.length > 0) {
-        setSelectedScenarioId(adventure.standaloneScenarios[0].id);
-      }
+      await processBuffer(buffer, { provider: 'local', fileName: file.name });
     } catch (err) {
       setError(
         `Failed to parse PDF module: ${err instanceof Error ? err.message : 'Unknown parsing error'}`
+      );
+    } finally {
+      setLoading(false);
+      setProgress(null);
+    }
+  };
+
+  const handleImportFromGoogleDrive = async () => {
+    setLoading(true);
+    setLoadingStage('OPENING GOOGLE DRIVE PICKER...');
+    setError(null);
+    gdrive.clearError();
+    setProgress(null);
+
+    try {
+      const downloaded = await gdrive.pickAndDownloadPdf();
+      if (!downloaded) {
+        return; // User cancelled picker or auth popup
+      }
+      await processBuffer(downloaded.buffer, {
+        provider: 'gdrive',
+        fileName: downloaded.fileName,
+        fileId: downloaded.fileId,
+        modifiedTime: downloaded.modifiedTime,
+      });
+    } catch (err) {
+      setError(
+        `Failed to import PDF from Google Drive: ${err instanceof Error ? err.message : 'Unknown error'}`
       );
     } finally {
       setLoading(false);
@@ -140,71 +164,101 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
           </p>
         </header>
 
-        {/* Upload Dropzone */}
+        {/* Upload Dropzone & Google Drive Import */}
         {!extractedAdventure && (
-          <div
-            onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-            style={{
-              ...styles.dropzone,
-              borderColor: isDragging ? 'var(--mosh-yellow)' : 'var(--border-medium)',
-              backgroundColor: isDragging ? 'rgba(255, 230, 0, 0.05)' : 'var(--bg-hull)',
-            }}
-          >
-            <input
-              type="file"
-              ref={fileInputRef}
-              onChange={handleFileChange}
-              accept=".pdf"
-              style={{ display: 'none' }}
-            />
+          <>
+            <div
+              onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+              onClick={() => !loading && fileInputRef.current?.click()}
+              style={{
+                ...styles.dropzone,
+                borderColor: isDragging ? 'var(--mosh-yellow)' : 'var(--border-medium)',
+                backgroundColor: isDragging ? 'rgba(255, 230, 0, 0.05)' : 'var(--bg-hull)',
+              }}
+            >
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleFileChange}
+                accept=".pdf"
+                style={{ display: 'none' }}
+              />
 
-            <div style={styles.dropzoneIcon}>
-              [ PDF // DOSSIER ]
-            </div>
+              <div style={styles.dropzoneIcon}>
+                [ PDF // DOSSIER ]
+              </div>
 
-            <div style={styles.dropzoneTitle}>
-              {loading ? 'ANALYZING MISSION DOSSIER...' : 'CLICK OR DRAG MOTHERSHIP MODULE PDF HERE'}
-            </div>
+              <div style={styles.dropzoneTitle}>
+                {loading ? loadingStage : 'CLICK OR DRAG MOTHERSHIP MODULE PDF HERE'}
+              </div>
 
-            <div style={styles.dropzoneHint}>
-              Supports official Mothership 1e adventure PDFs (e.g., <em>Another Bug Hunt</em>, <em>Dead Planet</em>, <em>Gradient Descent</em>)
-            </div>
+              <div style={styles.dropzoneHint}>
+                Supports official Mothership 1e adventure PDFs (e.g., <em>Another Bug Hunt</em>, <em>Dead Planet</em>, <em>Gradient Descent</em>)
+              </div>
 
-            {loading && progress && (
-              <div style={styles.progressContainer}>
-                <div style={styles.progressLabel}>
-                  EXTRACTING MISSION PAGES: {progress.current} / {progress.total}
+              {loading && progress && (
+                <div style={styles.progressContainer}>
+                  <div style={styles.progressLabel}>
+                    EXTRACTING MISSION PAGES: {progress.current} / {progress.total}
+                  </div>
+                  <div style={styles.progressBar}>
+                    <div
+                      style={{
+                        ...styles.progressFill,
+                        width: `${(progress.current / progress.total) * 100}%`,
+                      }}
+                    />
+                  </div>
                 </div>
-                <div style={styles.progressBar}>
-                  <div
-                    style={{
-                      ...styles.progressFill,
-                      width: `${(progress.current / progress.total) * 100}%`,
-                    }}
-                  />
+              )}
+
+              {!loading && (
+                <button
+                  type="button"
+                  className="mosh-btn mosh-btn-primary"
+                  style={{ marginTop: '16px', pointerEvents: 'none' }}
+                >
+                  SELECT LOCAL PDF MODULE
+                </button>
+              )}
+            </div>
+
+            {gdrive.configured && (
+              <div style={styles.driveImportBar}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="mosh-tag mosh-tag-cyan">OAUTH 2.0 // DRIVE.FILE</span>
+                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
+                      IMPORT FROM GOOGLE DRIVE
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                    {gdrive.connected
+                      ? `Linked as ${gdrive.userProfile?.emailAddress || 'Google Drive'}. Pick a PDF directly via Google Picker (least-privilege access).`
+                      : 'Authorize Google Drive to pick an existing Mothership PDF directly into your browser without downloading it first.'}
+                  </span>
                 </div>
+
+                <button
+                  type="button"
+                  disabled={loading || gdrive.busy}
+                  onClick={handleImportFromGoogleDrive}
+                  className="mosh-btn mosh-btn-cyan"
+                  style={{ padding: '10px 16px', fontSize: '11px', whiteSpace: 'nowrap' }}
+                >
+                  {loading || gdrive.busy ? 'LINKING DRIVE...' : 'PICK PDF FROM GOOGLE DRIVE'}
+                </button>
               </div>
             )}
-
-            {!loading && (
-              <button
-                type="button"
-                className="mosh-btn mosh-btn-primary"
-                style={{ marginTop: '16px', pointerEvents: 'none' }}
-              >
-                SELECT PDF MODULE
-              </button>
-            )}
-          </div>
+          </>
         )}
 
-        {error && (
+        {(error || gdrive.error) && (
           <div style={styles.errorBanner}>
             <span className="mosh-tag mosh-tag-red">ERROR</span>
-            <span>{error}</span>
+            <span>{error || gdrive.error}</span>
           </div>
         )}
 
@@ -243,7 +297,9 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
                 </div>
                 <div style={styles.metaItem}>
                   <span style={styles.metaLabel}>TOTAL PAGES:</span>
-                  <span style={styles.metaVal}>{progress ? progress.total : 'Indexed'}</span>
+                  <span style={styles.metaVal}>
+                    {parsedPageCount ?? extractedAdventure.source?.pageCount ?? 'Indexed'}
+                  </span>
                 </div>
                 <div style={styles.metaItem}>
                   <span style={styles.metaLabel}>INDEXED DOSSIER:</span>
@@ -251,6 +307,15 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
                     {Math.round((extractedAdventure.sourceText?.length || 0) / 1024)} KB Extracted
                   </span>
                 </div>
+                {extractedAdventure.source && (
+                  <div style={styles.metaItem}>
+                    <span style={styles.metaLabel}>SOURCE PROVENANCE:</span>
+                    <span style={styles.metaVal}>
+                      {extractedAdventure.source.provider === 'gdrive' ? 'Google Drive' : 'Local PDF'} ·{' '}
+                      {extractedAdventure.source.sha256.slice(0, 10)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Conditional: If separate standalone scenarios exist, allow selecting which to run */}
@@ -604,6 +669,17 @@ const styles: Record<string, React.CSSProperties> = {
     height: '100%',
     backgroundColor: 'var(--mosh-yellow)',
     transition: 'width 0.1s linear',
+  },
+  driveImportBar: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: '16px',
+    padding: '16px 20px',
+    backgroundColor: 'var(--bg-hull)',
+    border: '1px solid var(--border-medium)',
+    borderLeft: '3px solid var(--mosh-cyan)',
   },
   errorBanner: {
     padding: '12px 16px',

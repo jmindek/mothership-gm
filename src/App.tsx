@@ -1,12 +1,16 @@
 import React, { useState, useCallback, useEffect } from 'react';
-import { HomeScreen } from './ui/home-screen';
+import { HomeScreen, type UnifiedSaveEntry } from './ui/home-screen';
 import { PdfAdventureUpload } from './ui/pdf-adventure-upload';
 import { CommandConsole } from './ui/command-console';
 import { ConfigPanel } from './ui/config';
+import { useGDrive } from './ui/gdrive-context';
 import { createShip } from './core/ship';
 import {
   createNewGame,
+  createSaveState,
   saveGame,
+  getSaveState,
+  upsertSaveState,
   loadGame,
   listSavedGames,
   deleteSave,
@@ -23,11 +27,13 @@ import type { GameState, CrewMember, ShipSystemName, Adventure } from './types';
 type AppView = 'home' | 'new-game-pdf' | 'console';
 
 export function App() {
+  const gdrive = useGDrive();
   const [view, setView] = useState<AppView>('home');
   const [game, setGame] = useState<GameState | null>(null);
   const [warden, setWarden] = useState<Warden | null>(null);
   const [config, setConfig] = useState<LLMConfig>(DEFAULT_LITELLM_CONFIG);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [resumingSaveId, setResumingSaveId] = useState<string | null>(null);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [savedGamesList, setSavedGamesList] = useState(listSavedGames());
   const [wardenResponses, setWardenResponses] = useState<
@@ -43,59 +49,114 @@ export function App() {
     refreshSavedGames();
   }, [refreshSavedGames, view]);
 
+  // Save locally and fire a non-blocking Google Drive backup when linked
+  const persistGame = useCallback(
+    (nextGame: GameState) => {
+      saveGame(nextGame);
+      refreshSavedGames();
+      if (gdrive.connected) {
+        void gdrive.syncSaveToCloud(createSaveState(nextGame), { silent: true });
+      }
+    },
+    [refreshSavedGames, gdrive],
+  );
+
   // AC 1: Start a new game -> goes to PDF upload
   const handleStartNewGame = useCallback(() => {
     setView('new-game-pdf');
   }, []);
 
-  // AC 2: Continue a game -> loads save and transitions directly to console
-  const handleContinueGame = useCallback((saveId: string) => {
-    const loaded = loadGame(saveId);
-    if (!loaded) return;
+  // AC 2: Continue a game -> loads local or Google Drive save and transitions directly to console
+  const handleContinueGame = useCallback(
+    async (entry: UnifiedSaveEntry) => {
+      let loaded: GameState | null = null;
+      const shouldFetchCloud =
+        Boolean(entry.cloudFileId) &&
+        (!entry.hasLocal ||
+          (entry.cloudTimestamp !== undefined &&
+            entry.localTimestamp !== undefined &&
+            entry.cloudTimestamp > entry.localTimestamp));
 
-    setGame(loaded);
+      if (shouldFetchCloud && entry.cloudFileId) {
+        setResumingSaveId(entry.id);
+        try {
+          const downloaded = await gdrive.loadSaveFromCloud(entry.cloudFileId);
+          if (!downloaded) return;
+          upsertSaveState(downloaded, { forceOverwrite: true });
+          refreshSavedGames();
+          loaded = downloaded.game;
+        } finally {
+          setResumingSaveId(null);
+        }
+      } else {
+        loaded = loadGame(entry.id);
+      }
 
-    // Initialize Warden with the loaded adventure
-    const loadedWarden = new Warden(config);
-    loadedWarden.initialize(loaded.adventure || null);
-    setWarden(loadedWarden);
+      if (!loaded) return;
 
-    // Reconstruct conversation history from stored actions
-    const history: { type: 'warden' | 'player' | 'system'; content: string; playerName?: string; timestamp?: number }[] = [];
+      setGame(loaded);
 
-    history.push({
-      type: 'warden',
-      content: `[EXPEDITION RESUMED // ${loaded.adventure?.title || 'SECTOR LOG'}]\nTelemetry loaded for vessel: ${loaded.ship.name}. Active crew count: ${loaded.crew.length}. Awaiting survivor orders.`,
-      timestamp: loaded.timestamp,
-    });
+      // Initialize Warden with the loaded adventure
+      const loadedWarden = new Warden(config);
+      loadedWarden.initialize(loaded.adventure || null);
+      setWarden(loadedWarden);
 
-    if (loaded.playerActions && loaded.playerActions.length > 0) {
-      for (const act of loaded.playerActions) {
-        history.push({
-          type: 'player',
-          content: act.action,
-          playerName: act.playerName || 'Player',
-          timestamp: act.timestamp,
-        });
-        if (act.outcome) {
+      // Reconstruct conversation history from stored actions
+      const history: { type: 'warden' | 'player' | 'system'; content: string; playerName?: string; timestamp?: number }[] = [];
+
+      history.push({
+        type: 'warden',
+        content: `[EXPEDITION RESUMED // ${loaded.adventure?.title || 'SECTOR LOG'}]\nTelemetry loaded for vessel: ${loaded.ship.name}. Active crew count: ${loaded.crew.length}. Awaiting survivor orders.`,
+        timestamp: loaded.timestamp,
+      });
+
+      if (loaded.playerActions && loaded.playerActions.length > 0) {
+        for (const act of loaded.playerActions) {
           history.push({
-            type: 'warden',
-            content: act.outcome,
+            type: 'player',
+            content: act.action,
+            playerName: act.playerName || 'Player',
             timestamp: act.timestamp,
           });
+          if (act.outcome) {
+            history.push({
+              type: 'warden',
+              content: act.outcome,
+              timestamp: act.timestamp,
+            });
+          }
         }
       }
-    }
 
-    setWardenResponses(history);
-    setView('console');
-  }, [config]);
+      setWardenResponses(history);
+      setView('console');
+    },
+    [config, gdrive, refreshSavedGames],
+  );
 
-  // Delete a saved game
-  const handleDeleteGame = useCallback((saveId: string) => {
-    deleteSave(saveId);
-    refreshSavedGames();
-  }, [refreshSavedGames]);
+  // Push a local save up to Google Drive from Home Screen
+  const handleSyncSaveToDrive = useCallback(
+    async (gameId: string) => {
+      const saveState = getSaveState(gameId);
+      if (!saveState) return;
+      await gdrive.syncSaveToCloud(saveState);
+    },
+    [gdrive],
+  );
+
+  // Delete a saved game from local storage and/or Google Drive
+  const handleDeleteGame = useCallback(
+    async (entry: UnifiedSaveEntry) => {
+      if (entry.hasLocal) {
+        deleteSave(entry.id);
+        refreshSavedGames();
+      }
+      if (entry.cloudFileId && gdrive.connected) {
+        await gdrive.deleteSaveFromCloud(entry.cloudFileId);
+      }
+    },
+    [refreshSavedGames, gdrive],
+  );
 
   // AC 3 & AC 4: Complete PDF upload and take user to command console
   const handleAdventurePdfComplete = useCallback(
@@ -139,9 +200,8 @@ export function App() {
       newWarden.initialize(adventure);
       setWarden(newWarden);
 
-      // Save initial state to memory
-      saveGame(newGame);
-      refreshSavedGames();
+      // Save initial state locally (and to Google Drive if linked)
+      persistGame(newGame);
 
       // Atmospheric welcome transmission
       const scenarioNotice = selectedScenario
@@ -166,7 +226,7 @@ export function App() {
       // AC 4: Taken to the command console
       setView('console');
     },
-    [config, refreshSavedGames]
+    [config, persistGame]
   );
 
   // Process player actions inside command console
@@ -192,7 +252,7 @@ export function App() {
         });
 
         setGame(updatedGame);
-        saveGame(updatedGame);
+        persistGame(updatedGame);
 
         setWardenResponses((prev) => [
           ...prev,
@@ -211,16 +271,33 @@ export function App() {
         setIsProcessing(false);
       }
     },
-    [game, warden]
+    [game, warden, persistGame]
   );
 
-  // Quick save
+  // Quick save (local + silent Drive sync if already connected)
   const handleSave = useCallback(() => {
     if (game) {
-      saveGame(game);
-      refreshSavedGames();
+      persistGame(game);
     }
-  }, [game, refreshSavedGames]);
+  }, [game, persistGame]);
+
+  // Explicit Google Drive sync button inside Command Console
+  const handleManualCloudSync = useCallback(async () => {
+    if (!game) return;
+    saveGame(game);
+    refreshSavedGames();
+    const synced = await gdrive.syncSaveToCloud(createSaveState(game));
+    setWardenResponses((prev) => [
+      ...prev,
+      {
+        type: 'system',
+        content: synced
+          ? `[GDRIVE SYNC COMPLETE]: Expedition telemetry backed up to Mothership GM/saves/${game.id}.json.`
+          : '[GDRIVE SYNC FAILED]: Could not sync to Google Drive (open Config for status details). Local save remains intact.',
+        timestamp: Date.now(),
+      },
+    ]);
+  }, [game, gdrive, refreshSavedGames]);
 
   // Export save JSON to clipboard
   const handleExport = useCallback(() => {
@@ -255,7 +332,7 @@ export function App() {
       };
       const updatedGame = updateShip(game, repairedShip);
       setGame(updatedGame);
-      saveGame(updatedGame);
+      persistGame(updatedGame);
       setWardenResponses((prev) => [
         ...prev,
         {
@@ -265,7 +342,7 @@ export function App() {
         },
       ]);
     },
-    [game]
+    [game, persistGame]
   );
 
   // Update crew stress
@@ -289,9 +366,9 @@ export function App() {
         crew: updatedCrew,
       };
       setGame(updatedGame);
-      saveGame(updatedGame);
+      persistGame(updatedGame);
     },
-    [game]
+    [game, persistGame]
   );
 
   // Test LLM connection
@@ -306,9 +383,11 @@ export function App() {
         <HomeScreen
           onStartNewGame={handleStartNewGame}
           onContinueGame={handleContinueGame}
+          onSyncSaveToDrive={handleSyncSaveToDrive}
           onDeleteGame={handleDeleteGame}
           onOpenConfig={() => setShowConfigModal(true)}
           savedGames={savedGamesList}
+          resumingSaveId={resumingSaveId}
         />
       )}
 
@@ -328,6 +407,10 @@ export function App() {
           isProcessing={isProcessing}
           onAction={handleAction}
           onSave={handleSave}
+          onCloudSync={handleManualCloudSync}
+          driveConfigured={gdrive.configured}
+          driveConnected={gdrive.connected}
+          driveSyncing={gdrive.syncing}
           onExport={handleExport}
           onRepair={handleRepair}
           onUpdateCrewStress={handleUpdateCrewStress}

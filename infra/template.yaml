@@ -347,9 +347,10 @@ Resources:
     Type: AWS::CloudFront::ResponseHeadersPolicy
     Metadata:
       com.aws.cloudformation.Context:
-        why: custom policy adds CSP on top of standard HSTS/X-Frame-Options/nosniff/Referrer-Policy at $0 cost; allows bundled pdf.worker.mjs, Google Fonts, React inline styles, same-origin /api/llm proxy, and optional user-configured LLM endpoints
+        why: custom policy adds CSP on top of standard HSTS/X-Frame-Options/nosniff/Referrer-Policy at $0 cost; allows bundled pdf.worker.mjs, Google Fonts, Google Identity Services & Picker (drive.file OAuth), React inline styles, same-origin /api/llm proxy, and optional user-configured LLM endpoints
         must:
-          - keep object-src 'none', frame-ancestors 'none', script-src 'self', worker-src 'self'
+          - keep object-src 'none', frame-ancestors 'none', worker-src 'self'
+          - restrict script-src and frame-src strictly to 'self' and exact Google GIS/Picker origins
           - keep IncludeSubdomains/Preload false while using shared cloudfront.net domain
         mutable: change-with-constraints
     Properties:
@@ -360,12 +361,13 @@ Resources:
           ContentSecurityPolicy:
             ContentSecurityPolicy: >-
               default-src 'self';
-              script-src 'self';
+              script-src 'self' https://accounts.google.com https://apis.google.com https://www.gstatic.com;
               worker-src 'self';
               style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
               font-src 'self' https://fonts.gstatic.com;
               img-src 'self' data: blob:;
               connect-src 'self' https: http://localhost:* http://127.0.0.1:*;
+              frame-src https://accounts.google.com https://docs.google.com;
               object-src 'none';
               base-uri 'self';
               frame-ancestors 'none';

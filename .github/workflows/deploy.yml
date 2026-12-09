@@ -53,6 +53,9 @@ jobs:
         run: npm test
 
       - name: Build production bundle
+        env:
+          VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
+          VITE_GOOGLE_API_KEY: ${{ secrets.VITE_GOOGLE_API_KEY }}
         run: npm run build
 
       - name: Configure AWS credentials via OIDC
