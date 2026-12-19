@@ -223,9 +223,67 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
           </p>
         </header>
 
-        {/* Upload Dropzone & Google Drive Import */}
+        {/* Module Sources: 1. Codex Library (when populated) -> 2. Google Drive -> 3. Local PDF */}
         {!extractedAdventure && (
           <>
+            {indexedModules.length > 0 && (
+              <div style={styles.codexModulesBox}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                  <span className="mosh-tag mosh-tag-green">CODEX LIBRARY</span>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
+                    DEPLOY AN INDEXED MODULE ({indexedModules.length})
+                  </span>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                  {indexedModules.map((mod) => (
+                    <button
+                      key={mod.id}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleSelectIndexedModule(mod.id)}
+                      style={styles.codexModuleBtn}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: '12px', color: 'var(--mosh-yellow)', textAlign: 'left' }}>
+                        {mod.title}
+                      </div>
+                      <div style={{ fontSize: '10px', color: 'var(--text-muted)', textAlign: 'left' }}>
+                        {mod.pageCount}p · {mod.chunkCount} chunks ·{' '}
+                        {mod.embeddingDimensions ? `${mod.embeddingDimensions}D vector` : 'BM25'}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {gdrive.configured && (
+              <div style={styles.driveImportBar}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="mosh-tag mosh-tag-cyan">OAUTH 2.0 // DRIVE.FILE</span>
+                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
+                      IMPORT FROM GOOGLE DRIVE
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                    {gdrive.connected
+                      ? `Linked as ${gdrive.userProfile?.emailAddress || 'Google Drive'}. Pick a PDF directly via Google Picker (least-privilege access).`
+                      : 'Authorize Google Drive to pick an existing Mothership PDF directly into your browser without downloading it first.'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={loading || gdrive.busy}
+                  onClick={handleImportFromGoogleDrive}
+                  className="mosh-btn mosh-btn-cyan"
+                  style={{ padding: '10px 16px', fontSize: '11px', whiteSpace: 'nowrap' }}
+                >
+                  {loading || gdrive.busy ? 'LINKING DRIVE...' : 'PICK PDF FROM GOOGLE DRIVE'}
+                </button>
+              </div>
+            )}
+
             <div
               onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
               onDragLeave={() => setIsDragging(false)}
@@ -283,64 +341,6 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
                 </button>
               )}
             </div>
-
-            {gdrive.configured && (
-              <div style={styles.driveImportBar}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span className="mosh-tag mosh-tag-cyan">OAUTH 2.0 // DRIVE.FILE</span>
-                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                      IMPORT FROM GOOGLE DRIVE
-                    </span>
-                  </div>
-                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                    {gdrive.connected
-                      ? `Linked as ${gdrive.userProfile?.emailAddress || 'Google Drive'}. Pick a PDF directly via Google Picker (least-privilege access).`
-                      : 'Authorize Google Drive to pick an existing Mothership PDF directly into your browser without downloading it first.'}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={loading || gdrive.busy}
-                  onClick={handleImportFromGoogleDrive}
-                  className="mosh-btn mosh-btn-cyan"
-                  style={{ padding: '10px 16px', fontSize: '11px', whiteSpace: 'nowrap' }}
-                >
-                  {loading || gdrive.busy ? 'LINKING DRIVE...' : 'PICK PDF FROM GOOGLE DRIVE'}
-                </button>
-              </div>
-            )}
-
-            {indexedModules.length > 0 && (
-              <div style={styles.codexModulesBox}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
-                  <span className="mosh-tag mosh-tag-green">CODEX LIBRARY</span>
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                    OR DEPLOY AN ALREADY-INDEXED MODULE ({indexedModules.length})
-                  </span>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
-                  {indexedModules.map((mod) => (
-                    <button
-                      key={mod.id}
-                      type="button"
-                      disabled={loading}
-                      onClick={() => handleSelectIndexedModule(mod.id)}
-                      style={styles.codexModuleBtn}
-                    >
-                      <div style={{ fontWeight: 700, fontSize: '12px', color: 'var(--mosh-yellow)', textAlign: 'left' }}>
-                        {mod.title}
-                      </div>
-                      <div style={{ fontSize: '10px', color: 'var(--text-muted)', textAlign: 'left' }}>
-                        {mod.pageCount}p · {mod.chunkCount} chunks ·{' '}
-                        {mod.embeddingDimensions ? `${mod.embeddingDimensions}D vector` : 'BM25'}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </>
         )}
 
