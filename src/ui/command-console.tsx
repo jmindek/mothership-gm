@@ -1,16 +1,19 @@
 import React, { useState, useRef, useEffect } from 'react';
-import type { GameState, CrewMember, ShipSystemName } from '../types';
+import type { GameState, ShipSystemName } from '../types';
+import type { WardenTurnRetrievalResult } from '../rag/retriever';
+import { useRag } from './rag-context';
 
-interface Message {
+export interface ConsoleMessage {
   type: 'warden' | 'player' | 'system';
   content: string;
   playerName?: string;
   timestamp?: number;
+  retrieval?: WardenTurnRetrievalResult;
 }
 
 interface CommandConsoleProps {
   game: GameState;
-  wardenResponses: Message[];
+  wardenResponses: ConsoleMessage[];
   isProcessing: boolean;
   onAction: (action: string) => void;
   onSave: () => void;
@@ -22,6 +25,7 @@ interface CommandConsoleProps {
   onRepair: (system: ShipSystemName) => void;
   onUpdateCrewStress: (crewId: string, delta: number) => void;
   onOpenConfig: () => void;
+  onOpenCodex: () => void;
   onReturnHome: () => void;
 }
 
@@ -39,10 +43,13 @@ export function CommandConsole({
   onRepair,
   onUpdateCrewStress,
   onOpenConfig,
+  onOpenCodex,
   onReturnHome,
 }: CommandConsoleProps) {
+  const rag = useRag();
   const [input, setInput] = useState('');
   const [showDossier, setShowDossier] = useState(true);
+  const [expandedSourcesIdx, setExpandedSourcesIdx] = useState<number | null>(null);
   const [saveToast, setSaveToast] = useState(false);
   const [diceLog, setDiceLog] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -196,6 +203,15 @@ export function CommandConsole({
             title="Export save JSON to clipboard"
           >
             EXPORT
+          </button>
+
+          <button
+            onClick={onOpenCodex}
+            className="mosh-btn mosh-btn-cyan"
+            style={{ padding: '6px 10px', fontSize: '11px' }}
+            title="Search Mothership Codex & manage RAG library"
+          >
+            CODEX ({rag.documents.length})
           </button>
 
           <button
@@ -452,14 +468,61 @@ export function CommandConsole({
           <div style={styles.messageStream}>
             {wardenResponses.map((msg, index) => {
               if (msg.type === 'warden') {
+                const ragInfo = msg.retrieval;
+                const hasSources = Boolean(ragInfo && ragInfo.allResults.length > 0);
+                const isExpanded = expandedSourcesIdx === index;
+
                 return (
                   <div key={index} style={styles.wardenBubble}>
                     <div style={styles.messageMeta}>
                       <span className="mosh-tag mosh-tag-yellow">[ WARDEN // TRANSMISSION ]</span>
+                      {hasSources && ragInfo && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!rag.gmMode) {
+                              onOpenCodex();
+                              return;
+                            }
+                            setExpandedSourcesIdx(isExpanded ? null : index);
+                          }}
+                          className="mosh-btn"
+                          style={{ padding: '2px 7px', fontSize: '9px', marginLeft: 'auto' }}
+                          title={
+                            rag.gmMode
+                              ? 'Inspect retrieved RAG chunks grounding this Warden reply'
+                              : 'Spoiler Shield active — unlock GM Mode in Codex to inspect RAG chunks'
+                          }
+                        >
+                          {rag.gmMode
+                            ? `RAG: ${ragInfo.allResults.length} CHUNKS · ${ragInfo.mode.toUpperCase()} · ${ragInfo.tookMs}ms ${isExpanded ? '[-]' : '[+]'}`
+                            : `RAG GROUNDED (${ragInfo.allResults.length} · SHIELDED)`}
+                        </button>
+                      )}
                     </div>
                     <div style={styles.wardenContent}>
                       {msg.content}
                     </div>
+                    {hasSources && ragInfo && rag.gmMode && isExpanded && (
+                      <div style={styles.ragSourcesDrawer}>
+                        <div style={{ fontSize: '10px', color: 'var(--mosh-cyan)', fontWeight: 700, marginBottom: '6px' }}>
+                          RETRIEVED GM CONTEXT (~{ragInfo.totalTokens} TOKENS · {ragInfo.mode.toUpperCase()})
+                        </div>
+                        {ragInfo.allResults.map((src) => (
+                          <div key={src.chunk.id} style={styles.ragSourceItem}>
+                            <div style={{ fontSize: '10px', color: 'var(--mosh-yellow)', fontWeight: 700 }}>
+                              [{src.doc.category.toUpperCase()}] {src.doc.title}
+                              {src.chunk.page !== undefined ? ` · p.${src.chunk.page}` : ''}
+                              {src.chunk.heading ? ` · ${src.chunk.heading}` : ''}
+                            </div>
+                            <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                              {src.chunk.text.slice(0, 220)}
+                              {src.chunk.text.length > 220 ? '...' : ''}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -841,6 +904,10 @@ const styles: Record<string, React.CSSProperties> = {
   },
   messageMeta: {
     marginBottom: '6px',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flexWrap: 'wrap',
   },
   wardenBubble: {
     backgroundColor: 'var(--bg-hull)',
@@ -856,6 +923,20 @@ const styles: Record<string, React.CSSProperties> = {
     lineHeight: 1.6,
     whiteSpace: 'pre-wrap',
     fontSize: '13px',
+  },
+  ragSourcesDrawer: {
+    marginTop: '10px',
+    padding: '8px 10px',
+    backgroundColor: 'var(--bg-inset)',
+    border: '1px solid var(--border-subtle)',
+    borderLeft: '2px solid var(--mosh-cyan)',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  ragSourceItem: {
+    paddingBottom: '6px',
+    borderBottom: '1px solid var(--border-subtle)',
   },
   playerBubble: {
     backgroundColor: 'var(--bg-card)',

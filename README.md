@@ -61,6 +61,7 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 ## Core Features
 
 - **PDF Module Ingestion**: Fast, client-side PDF parser with page-by-page progress. Keeps confidential monster stats, GM tips, and maps restricted to the AI Warden while providing spoiler-shield protection to players.
+- **Mission RAG & Warden Codex**: Persists an unbounded multi-book library (rulebooks, bestiaries, world notes, and modules from Local disk or Google Drive) in browser IndexedDB (`Float32Array` + BM25 Hybrid RRF), injects only Top-K relevant chunks per Warden turn instead of stuffing full PDFs into prompts, and provides Spoiler-Shielded Codex Search (`PLAYER-SAFE` vs `GM MODE`).
 - **Anthology Scenario Detection**: Automatically parses multi-part campaign anthologies into selectable operational missions.
 - **Mothership 1e Tactical Mechanics**:
   - 4 Core Classes: Marine, Scientist, Android, Teamster.
@@ -92,6 +93,22 @@ Google Drive access uses **Google Identity Services (GIS)** + **Google Picker** 
 ### 2. Local Development & Production Deploys
 - **Local**: Copy `.env.example` to `.env.local` (gitignored) and populate `VITE_GOOGLE_CLIENT_ID` and `VITE_GOOGLE_API_KEY`.
 - **AWS Production**: Add `VITE_GOOGLE_CLIENT_ID` and `VITE_GOOGLE_API_KEY` as GitHub Repository Secrets (injected at build time by `.github/workflows/deploy.yml`), and deploy the updated `infra/template.yaml` CloudFront CSP policy.
+
+---
+
+## Mission RAG & Warden Codex (Local oMLX / AWS Proxy)
+
+1. **Local Embeddings via LiteLLM + oMLX (Apple Silicon)**:
+   - Start oMLX and your LiteLLM proxy on `http://localhost:4000`.
+   - Set `LITELLM_BASE_URL=http://localhost:4000` and `LITELLM_API_KEY=<your-litellm-token>` in `.env.local` (gitignored, server-side Vite dev proxy only — never bundled into browser JS or `dist/`).
+   - Open **`[ WARDEN LINK CONFIG ]`** → **Mission RAG**: Base URL defaults to `/api/llm` (authenticated automatically by the Vite proxy locally and by Lambda + SSM in AWS). Click **`FETCH MODELS`**, select your embedding model, and click **`TEST EMBEDDINGS`**.
+   - Optional: configure a rerank model ID to enable second-stage `/v1/rerank`.
+   - If no embedding server is running, the Codex automatically falls back to pure-TypeScript **BM25 lexical search**.
+2. **Hosted AWS CloudFront**:
+   - Configure an optional `embedding-model` SSM parameter via `./scripts/manage-llm.sh set` and deploy `infra/template.yaml` to enable `/api/llm/v1/embeddings`.
+3. **Indexing Your Library**:
+   - Open **`[ WARDEN CODEX / RAG ]`** → **Persisted Library** to add PDFs, Markdown, or TXT files from Local disk or Google Drive.
+   - Tag books as `RULES` / `WORLD` (Player-Safe) or `WARDEN` / `MODULE` (Spoiler-Shielded GM-only). Indexes persist in IndexedDB by `sha256` and can be synced across devices via `Mothership GM/indexes/` in Google Drive.
 
 ---
 

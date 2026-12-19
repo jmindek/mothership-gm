@@ -10,20 +10,35 @@ import {
   revokeDriveAccessToken,
   type GDriveAuthToken,
 } from '../integrations/gdrive/auth';
-import { pickDrivePdf } from '../integrations/gdrive/picker';
+import {
+  pickDrivePdf,
+  pickDriveCodexFile,
+  loadPickerPrefs,
+  savePickerPrefs,
+  type DrivePickerViewMode,
+  type GDrivePickerPrefs,
+} from '../integrations/gdrive/picker';
 import {
   GDriveApiError,
   getDriveUserProfile,
   downloadDrivePdf,
+  downloadDriveCodexFile,
   ensureSavesFolder,
+  ensureIndexesFolder,
   listCloudSaves,
+  listCloudIndexes as listDriveIndexesApi,
   uploadCloudSave,
+  uploadCloudIndex as uploadDriveIndexApi,
   downloadCloudSave,
+  downloadCloudIndex as downloadDriveIndexApi,
   deleteCloudSave,
   type DriveUserProfile,
   type DownloadedDrivePdf,
+  type DownloadedDriveCodexFile,
   type CloudSaveSummary,
+  type CloudIndexSummary,
 } from '../integrations/gdrive/drive-api';
+import type { RagIndexBundle } from '../rag/types';
 import type { SaveState } from '../types';
 
 export interface GDriveContextValue {
@@ -35,15 +50,22 @@ export interface GDriveContextValue {
   error: string | null;
   userProfile: DriveUserProfile | null;
   cloudSaves: CloudSaveSummary[];
+  pickerPrefs: GDrivePickerPrefs;
+  setPickerViewMode: (mode: DrivePickerViewMode) => void;
+  clearLastPickerFolder: () => void;
   clearError: () => void;
   setRuntimeOverride: (override: Partial<Pick<GDriveConfig, 'clientId' | 'apiKey'>>) => void;
   connect: (prompt?: '' | 'consent' | 'select_account') => Promise<string | null>;
   disconnect: () => Promise<void>;
   refreshCloudSaves: () => Promise<CloudSaveSummary[]>;
   pickAndDownloadPdf: () => Promise<DownloadedDrivePdf | null>;
+  pickAndDownloadCodexFile: () => Promise<DownloadedDriveCodexFile | null>;
   syncSaveToCloud: (saveState: SaveState, options?: { silent?: boolean }) => Promise<CloudSaveSummary | null>;
   loadSaveFromCloud: (fileId: string) => Promise<SaveState | null>;
   deleteSaveFromCloud: (fileId: string) => Promise<boolean>;
+  listCloudIndexes: () => Promise<CloudIndexSummary[]>;
+  uploadCloudIndex: (bundle: RagIndexBundle, existingFileId?: string) => Promise<CloudIndexSummary | null>;
+  downloadCloudIndex: (fileId: string) => Promise<RagIndexBundle | null>;
 }
 
 const GDriveContext = createContext<GDriveContextValue | null>(null);
@@ -55,12 +77,17 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
   const [token, setToken] = useState<GDriveAuthToken | null>(null);
   const [userProfile, setUserProfile] = useState<DriveUserProfile | null>(null);
   const [cloudSaves, setCloudSaves] = useState<CloudSaveSummary[]>([]);
+  const [pickerPrefs, setPickerPrefs] = useState<GDrivePickerPrefs>(() => loadPickerPrefs());
+  const pickerPrefsRef = useRef<GDrivePickerPrefs>(pickerPrefs);
+  pickerPrefsRef.current = pickerPrefs;
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const tokenRef = useRef<GDriveAuthToken | null>(null);
+  const rootFolderIdRef = useRef<string | null>(null);
   const savesFolderIdRef = useRef<string | null>(null);
+  const indexesFolderIdRef = useRef<string | null>(null);
   const cloudSavesRef = useRef<CloudSaveSummary[]>([]);
 
   const config = useMemo(() => resolveGDriveConfig(runtimeOverride), [runtimeOverride]);
@@ -69,7 +96,9 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
 
   const clearSessionState = useCallback(() => {
     tokenRef.current = null;
+    rootFolderIdRef.current = null;
     savesFolderIdRef.current = null;
+    indexesFolderIdRef.current = null;
     cloudSavesRef.current = [];
     setToken(null);
     setUserProfile(null);
@@ -92,9 +121,21 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
 
   const ensureFolderId = useCallback(async (accessToken: string): Promise<string> => {
     if (savesFolderIdRef.current) return savesFolderIdRef.current;
-    const { savesFolderId } = await ensureSavesFolder(accessToken);
+    const { rootFolderId, savesFolderId } = await ensureSavesFolder(accessToken);
+    rootFolderIdRef.current = rootFolderId;
     savesFolderIdRef.current = savesFolderId;
     return savesFolderId;
+  }, []);
+
+  const ensureIndexesFolderId = useCallback(async (accessToken: string): Promise<string> => {
+    if (indexesFolderIdRef.current) return indexesFolderIdRef.current;
+    const { rootFolderId, indexesFolderId } = await ensureIndexesFolder(
+      accessToken,
+      rootFolderIdRef.current || undefined,
+    );
+    rootFolderIdRef.current = rootFolderId;
+    indexesFolderIdRef.current = indexesFolderId;
+    return indexesFolderId;
   }, []);
 
   const loadCloudSaveListWithToken = useCallback(
@@ -181,6 +222,23 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
     }
   }, [loadCloudSaveListWithToken, handleApiError]);
 
+  const updatePickerPrefs = useCallback((next: GDrivePickerPrefs) => {
+    pickerPrefsRef.current = next;
+    setPickerPrefs(next);
+    savePickerPrefs(next);
+  }, []);
+
+  const setPickerViewMode = useCallback(
+    (mode: DrivePickerViewMode) => {
+      updatePickerPrefs({ ...pickerPrefsRef.current, viewMode: mode });
+    },
+    [updatePickerPrefs],
+  );
+
+  const clearLastPickerFolder = useCallback(() => {
+    updatePickerPrefs({ viewMode: pickerPrefsRef.current.viewMode, lastFolderId: undefined });
+  }, [updatePickerPrefs]);
+
   const pickAndDownloadPdf = useCallback(async (): Promise<DownloadedDrivePdf | null> => {
     if (!configured) {
       setError('Google Drive is not configured.');
@@ -197,17 +255,24 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
         accessToken,
         apiKey: config.apiKey,
         appId: config.appId,
+        viewMode: pickerPrefsRef.current.viewMode,
+        lastFolderId: pickerPrefsRef.current.lastFolderId,
       });
       if (!picked) return null;
 
-      return await downloadDrivePdf(accessToken, picked.fileId);
+      const downloaded = await downloadDrivePdf(accessToken, picked.fileId);
+      const folderId = picked.parentId || downloaded.parentId;
+      if (folderId && folderId !== pickerPrefsRef.current.lastFolderId) {
+        updatePickerPrefs({ ...pickerPrefsRef.current, lastFolderId: folderId });
+      }
+      return downloaded;
     } catch (err) {
       handleApiError(err);
       return null;
     } finally {
       setBusy(false);
     }
-  }, [configured, ensureValidAccessToken, config.apiKey, config.appId, handleApiError]);
+  }, [configured, ensureValidAccessToken, config.apiKey, config.appId, handleApiError, updatePickerPrefs]);
 
   const syncSaveToCloud = useCallback(
     async (
@@ -286,6 +351,94 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
     [ensureValidAccessToken, handleApiError],
   );
 
+  const pickAndDownloadCodexFile = useCallback(async (): Promise<DownloadedDriveCodexFile | null> => {
+    if (!configured) {
+      setError('Google Drive is not configured.');
+      return null;
+    }
+
+    setBusy(true);
+    setError(null);
+    try {
+      const accessToken = await ensureValidAccessToken();
+      if (!accessToken) return null;
+
+      const picked = await pickDriveCodexFile({
+        accessToken,
+        apiKey: config.apiKey,
+        appId: config.appId,
+        viewMode: pickerPrefsRef.current.viewMode,
+        lastFolderId: pickerPrefsRef.current.lastFolderId,
+      });
+      if (!picked) return null;
+
+      const downloaded = await downloadDriveCodexFile(accessToken, picked.fileId);
+      const folderId = picked.parentId || downloaded.parentId;
+      if (folderId && folderId !== pickerPrefsRef.current.lastFolderId) {
+        updatePickerPrefs({ ...pickerPrefsRef.current, lastFolderId: folderId });
+      }
+      return downloaded;
+    } catch (err) {
+      handleApiError(err);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }, [configured, ensureValidAccessToken, config.apiKey, config.appId, handleApiError, updatePickerPrefs]);
+
+  const listCloudIndexes = useCallback(async (): Promise<CloudIndexSummary[]> => {
+    setSyncing(true);
+    setError(null);
+    try {
+      const accessToken = await ensureValidAccessToken();
+      if (!accessToken) return [];
+      const folderId = await ensureIndexesFolderId(accessToken);
+      return await listDriveIndexesApi(accessToken, folderId);
+    } catch (err) {
+      handleApiError(err);
+      return [];
+    } finally {
+      setSyncing(false);
+    }
+  }, [ensureValidAccessToken, ensureIndexesFolderId, handleApiError]);
+
+  const uploadCloudIndex = useCallback(
+    async (bundle: RagIndexBundle, existingFileId?: string): Promise<CloudIndexSummary | null> => {
+      setSyncing(true);
+      setError(null);
+      try {
+        const accessToken = await ensureValidAccessToken();
+        if (!accessToken) return null;
+        const folderId = await ensureIndexesFolderId(accessToken);
+        return await uploadDriveIndexApi(accessToken, folderId, bundle, existingFileId);
+      } catch (err) {
+        handleApiError(err);
+        return null;
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [ensureValidAccessToken, ensureIndexesFolderId, handleApiError],
+  );
+
+  const downloadCloudIndex = useCallback(
+    async (fileId: string): Promise<RagIndexBundle | null> => {
+      setBusy(true);
+      setError(null);
+      try {
+        const accessToken = await ensureValidAccessToken();
+        if (!accessToken) return null;
+        return await downloadDriveIndexApi(accessToken, fileId);
+      } catch (err) {
+        handleApiError(err);
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [ensureValidAccessToken, handleApiError],
+  );
+
   const setRuntimeOverride = useCallback(
     (override: Partial<Pick<GDriveConfig, 'clientId' | 'apiKey'>>) => {
       clearSessionState();
@@ -307,15 +460,22 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
       error,
       userProfile,
       cloudSaves,
+      pickerPrefs,
+      setPickerViewMode,
+      clearLastPickerFolder,
       clearError,
       setRuntimeOverride,
       connect,
       disconnect,
       refreshCloudSaves,
       pickAndDownloadPdf,
+      pickAndDownloadCodexFile,
       syncSaveToCloud,
       loadSaveFromCloud,
       deleteSaveFromCloud,
+      listCloudIndexes,
+      uploadCloudIndex,
+      downloadCloudIndex,
     }),
     [
       config,
@@ -326,15 +486,22 @@ export function GDriveProvider({ children }: { children: React.ReactNode }) {
       error,
       userProfile,
       cloudSaves,
+      pickerPrefs,
+      setPickerViewMode,
+      clearLastPickerFolder,
       clearError,
       setRuntimeOverride,
       connect,
       disconnect,
       refreshCloudSaves,
       pickAndDownloadPdf,
+      pickAndDownloadCodexFile,
       syncSaveToCloud,
       loadSaveFromCloud,
       deleteSaveFromCloud,
+      listCloudIndexes,
+      uploadCloudIndex,
+      downloadCloudIndex,
     ],
   );
 

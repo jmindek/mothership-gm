@@ -1,20 +1,26 @@
 import { hasPdfMagicHeader } from '../../adventures/pdf-utils';
 import { validateSaveState } from '../../core/session';
+import { validateRagIndexBundle } from '../../rag/vector-store';
+import type { RagIndexBundle } from '../../rag/types';
 import type { SaveState } from '../../types';
 
 // ─── Google Drive v3 API Client ──────────────────────────────────────────────
 // Direct browser-to-Google fetch client scoped to `drive.file`.
-// Handles large PDF downloads (up to 100 MB) and campaign save sync in
-// `Mothership GM/saves/`.
+// Handles large PDF downloads (up to 100 MB), Codex Markdown/TXT docs,
+// campaign save sync in `Mothership GM/saves/`, and RAG index sync in
+// `Mothership GM/indexes/`.
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 
 export const MAX_PDF_BYTES = 100 * 1024 * 1024; // 100 MB
 export const MAX_SAVE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_TEXT_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_INDEX_BUNDLE_BYTES = 50 * 1024 * 1024; // 50 MB
 
 export const ROOT_FOLDER_NAME = 'Mothership GM';
 export const SAVES_FOLDER_NAME = 'saves';
+export const INDEXES_FOLDER_NAME = 'indexes';
 
 export type GDriveErrorCode =
   | 'UNAUTHORIZED'
@@ -47,6 +53,7 @@ export interface DownloadedDrivePdf {
   fileName: string;
   modifiedTime?: string;
   sizeBytes: number;
+  parentId?: string;
 }
 
 export interface CloudSaveSummary {
@@ -141,9 +148,9 @@ export async function getDriveUserProfile(accessToken: string): Promise<DriveUse
 export async function downloadDrivePdf(accessToken: string, fileId: string): Promise<DownloadedDrivePdf> {
   const encodedId = encodeURIComponent(fileId);
 
-  // 1. Inspect metadata first (MIME type + size cap)
+  // 1. Inspect metadata first (MIME type + size cap + parent folder ID)
   const metaRes = await safeFetch(
-    `${DRIVE_API_BASE}/files/${encodedId}?fields=id,name,mimeType,size,modifiedTime`,
+    `${DRIVE_API_BASE}/files/${encodedId}?fields=id,name,mimeType,size,modifiedTime,parents`,
     { headers: authHeaders(accessToken) },
   );
   if (!metaRes.ok) {
@@ -156,6 +163,7 @@ export async function downloadDrivePdf(accessToken: string, fileId: string): Pro
     mimeType?: string;
     size?: string;
     modifiedTime?: string;
+    parents?: string[];
   };
 
   const fileName = meta.name || 'module.pdf';
@@ -205,6 +213,7 @@ export async function downloadDrivePdf(accessToken: string, fileId: string): Pro
     fileName,
     modifiedTime: meta.modifiedTime,
     sizeBytes: buffer.byteLength,
+    parentId: meta.parents?.[0],
   };
 }
 
@@ -492,4 +501,338 @@ export async function deleteCloudSave(accessToken: string, fileId: string): Prom
   if (!res.ok && res.status !== 404) {
     throw mapHttpError(res.status, 'Failed to delete cloud save from Google Drive');
   }
+}
+
+// ─── Codex Multi-Format Download & RAG Index Sync ────────────────────────────
+
+export interface DownloadedDriveCodexFile {
+  kind: 'pdf' | 'text';
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  modifiedTime?: string;
+  sizeBytes: number;
+  parentId?: string;
+  buffer?: ArrayBuffer;
+  text?: string;
+}
+
+export interface CloudIndexSummary {
+  fileId: string;
+  docId: string;
+  sha256: string;
+  title: string;
+  category: string;
+  chunkCount: number;
+  embeddingModel?: string;
+  modifiedTime?: string;
+}
+
+/**
+ * Download a PDF, Markdown, or plain-text Codex document picked from Google Drive.
+ */
+export async function downloadDriveCodexFile(
+  accessToken: string,
+  fileId: string,
+): Promise<DownloadedDriveCodexFile> {
+  const encodedId = encodeURIComponent(fileId);
+  const metaRes = await safeFetch(
+    `${DRIVE_API_BASE}/files/${encodedId}?fields=id,name,mimeType,size,modifiedTime,parents`,
+    { headers: authHeaders(accessToken) },
+  );
+  if (!metaRes.ok) {
+    throw mapHttpError(metaRes.status, 'Failed to read Codex file metadata from Google Drive');
+  }
+
+  const meta = (await metaRes.json()) as {
+    id?: string;
+    name?: string;
+    mimeType?: string;
+    size?: string;
+    modifiedTime?: string;
+    parents?: string[];
+  };
+
+  const fileName = meta.name || 'codex-document';
+  const mimeType = (meta.mimeType || '').toLowerCase();
+  const lowerName = fileName.toLowerCase();
+
+  const isPdf =
+    mimeType === 'application/pdf' ||
+    (mimeType === 'application/octet-stream' && lowerName.endsWith('.pdf'));
+  if (isPdf) {
+    const pdf = await downloadDrivePdf(accessToken, fileId);
+    return {
+      kind: 'pdf',
+      fileId: pdf.fileId,
+      fileName: pdf.fileName,
+      mimeType: 'application/pdf',
+      modifiedTime: pdf.modifiedTime,
+      sizeBytes: pdf.sizeBytes,
+      parentId: pdf.parentId || meta.parents?.[0],
+      buffer: pdf.buffer,
+    };
+  }
+
+  const isText =
+    mimeType === 'text/plain' ||
+    mimeType === 'text/markdown' ||
+    mimeType === 'text/x-markdown' ||
+    lowerName.endsWith('.md') ||
+    lowerName.endsWith('.markdown') ||
+    lowerName.endsWith('.txt');
+
+  if (!isText) {
+    throw new GDriveApiError(
+      `Unsupported Codex file type (${meta.mimeType || 'unknown'}). Select a PDF, Markdown (.md), or text (.txt) file.`,
+      'INVALID_FILE',
+    );
+  }
+
+  const declaredSize = meta.size ? Number(meta.size) : 0;
+  if (Number.isFinite(declaredSize) && declaredSize > MAX_TEXT_DOC_BYTES) {
+    throw new GDriveApiError(
+      `Text document exceeds maximum size of ${Math.round(MAX_TEXT_DOC_BYTES / (1024 * 1024))} MB.`,
+      'SIZE_LIMIT',
+    );
+  }
+
+  const mediaRes = await safeFetch(`${DRIVE_API_BASE}/files/${encodedId}?alt=media`, {
+    headers: authHeaders(accessToken),
+  });
+  if (!mediaRes.ok) {
+    throw mapHttpError(mediaRes.status, 'Failed to download text document from Google Drive');
+  }
+
+  const text = await mediaRes.text();
+  const sizeBytes = new TextEncoder().encode(text).byteLength;
+  if (sizeBytes > MAX_TEXT_DOC_BYTES) {
+    throw new GDriveApiError(
+      `Text document exceeds maximum size of ${Math.round(MAX_TEXT_DOC_BYTES / (1024 * 1024))} MB.`,
+      'SIZE_LIMIT',
+    );
+  }
+
+  return {
+    kind: 'text',
+    fileId: meta.id || fileId,
+    fileName,
+    mimeType: lowerName.endsWith('.md') ? 'text/markdown' : 'text/plain',
+    modifiedTime: meta.modifiedTime,
+    sizeBytes,
+    parentId: meta.parents?.[0],
+    text,
+  };
+}
+
+/**
+ * Ensure `Mothership GM/indexes` exists under the user's Drive (`drive.file` scope).
+ */
+export async function ensureIndexesFolder(
+  accessToken: string,
+  knownRootFolderId?: string,
+): Promise<{ rootFolderId: string; indexesFolderId: string }> {
+  let rootFolderId = knownRootFolderId || (await findFolder(accessToken, ROOT_FOLDER_NAME, 'root'));
+  if (!rootFolderId) {
+    rootFolderId = await createFolder(accessToken, ROOT_FOLDER_NAME);
+  }
+
+  let indexesFolderId = await findFolder(accessToken, INDEXES_FOLDER_NAME, rootFolderId);
+  if (!indexesFolderId) {
+    indexesFolderId = await createFolder(accessToken, INDEXES_FOLDER_NAME, rootFolderId);
+  }
+
+  return { rootFolderId, indexesFolderId };
+}
+
+/**
+ * List RAG index bundles stored in `Mothership GM/indexes/`.
+ */
+export async function listCloudIndexes(
+  accessToken: string,
+  indexesFolderId: string,
+): Promise<CloudIndexSummary[]> {
+  const q = [
+    `'${escapeDriveQueryLiteral(indexesFolderId)}' in parents`,
+    `mimeType = 'application/json'`,
+    'trashed = false',
+  ].join(' and ');
+
+  const params = new URLSearchParams({
+    q,
+    fields: 'files(id,name,modifiedTime,appProperties)',
+    orderBy: 'modifiedTime desc',
+    pageSize: '100',
+    spaces: 'drive',
+  });
+
+  const res = await safeFetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok) {
+    throw mapHttpError(res.status, 'Failed to list Codex indexes in Google Drive');
+  }
+
+  const data = (await res.json()) as {
+    files?: Array<{
+      id?: string;
+      name?: string;
+      modifiedTime?: string;
+      appProperties?: Record<string, string>;
+    }>;
+  };
+
+  const results: CloudIndexSummary[] = [];
+  for (const file of data.files || []) {
+    if (!file.id) continue;
+    const props = file.appProperties || {};
+    if (!props.sha256 || !props.docId) continue;
+    results.push({
+      fileId: file.id,
+      docId: props.docId,
+      sha256: props.sha256,
+      title: props.title || file.name || 'Codex Index',
+      category: props.category || 'module',
+      chunkCount: Number(props.chunkCount) || 0,
+      embeddingModel: props.embeddingModel || undefined,
+      modifiedTime: file.modifiedTime,
+    });
+  }
+  return results;
+}
+
+/**
+ * Upload (create or update) a portable RagIndexBundle in `Mothership GM/indexes/`.
+ */
+export async function uploadCloudIndex(
+  accessToken: string,
+  indexesFolderId: string,
+  bundle: RagIndexBundle,
+  existingFileId?: string,
+): Promise<CloudIndexSummary> {
+  const payloadJson = JSON.stringify(bundle);
+  const byteLength = new TextEncoder().encode(payloadJson).byteLength;
+  if (byteLength > MAX_INDEX_BUNDLE_BYTES) {
+    throw new GDriveApiError(
+      `Index bundle exceeds maximum sync size (${Math.round(MAX_INDEX_BUNDLE_BYTES / (1024 * 1024))} MB).`,
+      'SIZE_LIMIT',
+    );
+  }
+
+  const appProperties: Record<string, string> = {
+    docId: truncateAppProp(bundle.doc.id, 60),
+    sha256: truncateAppProp(bundle.doc.sha256, 64),
+    title: truncateAppProp(bundle.doc.title, 60),
+    category: truncateAppProp(bundle.doc.category, 20),
+    chunkCount: String(bundle.doc.chunkCount),
+    embeddingModel: truncateAppProp(bundle.doc.embeddingModel || '', 60),
+  };
+
+  const filename = `${bundle.doc.sha256.slice(0, 24)}.rag.json`;
+
+  const doUpload = async (fileId?: string): Promise<Response> => {
+    const metadata: Record<string, unknown> = {
+      name: filename,
+      mimeType: 'application/json',
+      appProperties,
+    };
+    if (!fileId) {
+      metadata.parents = [indexesFolderId];
+    }
+
+    const boundary = generateMultipartBoundary();
+    const body = [
+      `--${boundary}`,
+      'Content-Type: application/json; charset=UTF-8',
+      '',
+      JSON.stringify(metadata),
+      `--${boundary}`,
+      'Content-Type: application/json; charset=UTF-8',
+      '',
+      payloadJson,
+      `--${boundary}--`,
+    ].join('\r\n');
+
+    const url = fileId
+      ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,modifiedTime`
+      : `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,modifiedTime`;
+
+    return safeFetch(url, {
+      method: fileId ? 'PATCH' : 'POST',
+      headers: authHeaders(accessToken, {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      }),
+      body,
+    });
+  };
+
+  let res = await doUpload(existingFileId);
+  if (existingFileId && res.status === 404) {
+    res = await doUpload(undefined);
+  }
+  if (!res.ok) {
+    throw mapHttpError(res.status, 'Failed to sync Codex index to Google Drive');
+  }
+
+  const uploaded = (await res.json()) as { id?: string; modifiedTime?: string };
+  if (!uploaded.id) {
+    throw new GDriveApiError('Google Drive did not return an ID for uploaded index.', 'API_ERROR');
+  }
+
+  return {
+    fileId: uploaded.id,
+    docId: bundle.doc.id,
+    sha256: bundle.doc.sha256,
+    title: bundle.doc.title,
+    category: bundle.doc.category,
+    chunkCount: bundle.doc.chunkCount,
+    embeddingModel: bundle.doc.embeddingModel,
+    modifiedTime: uploaded.modifiedTime,
+  };
+}
+
+/**
+ * Download and validate a RagIndexBundle JSON file from Google Drive.
+ */
+export async function downloadCloudIndex(
+  accessToken: string,
+  fileId: string,
+): Promise<RagIndexBundle> {
+  const encodedId = encodeURIComponent(fileId);
+  const metaRes = await safeFetch(`${DRIVE_API_BASE}/files/${encodedId}?fields=id,size`, {
+    headers: authHeaders(accessToken),
+  });
+  if (!metaRes.ok) {
+    throw mapHttpError(metaRes.status, 'Failed to read Codex index metadata from Google Drive');
+  }
+  const meta = (await metaRes.json()) as { size?: string };
+  const declaredSize = meta.size ? Number(meta.size) : 0;
+  if (Number.isFinite(declaredSize) && declaredSize > MAX_INDEX_BUNDLE_BYTES) {
+    throw new GDriveApiError(
+      `Cloud index exceeds maximum allowed size (${Math.round(MAX_INDEX_BUNDLE_BYTES / (1024 * 1024))} MB).`,
+      'SIZE_LIMIT',
+    );
+  }
+
+  const res = await safeFetch(`${DRIVE_API_BASE}/files/${encodedId}?alt=media`, {
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok) {
+    throw mapHttpError(res.status, 'Failed to download Codex index from Google Drive');
+  }
+
+  const text = await res.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new GDriveApiError('Cloud index file is corrupted (invalid JSON).', 'INVALID_FILE');
+  }
+
+  const valid = validateRagIndexBundle(parsed);
+  if (!valid) {
+    throw new GDriveApiError('Cloud index file failed schema validation.', 'INVALID_FILE');
+  }
+
+  return valid;
 }

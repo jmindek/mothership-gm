@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { DEFAULT_LITELLM_CONFIG, type LLMConfig } from '../ai/llm/openai-compatible';
 import { useGDrive } from './gdrive-context';
+import { useRag } from './rag-context';
+import type { RagConfig } from '../rag/types';
 
 // ─── Configuration Panel ─────────────────────────────────────────────────────
 
@@ -14,19 +16,69 @@ interface ConfigPanelProps {
 
 export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: ConfigPanelProps) {
   const gdrive = useGDrive();
+  const rag = useRag();
   const [localConfig, setLocalConfig] = useState<LLMConfig>(config || DEFAULT_LITELLM_CONFIG);
+  const [ragDraft, setRagDraft] = useState<RagConfig>(rag.config);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [ragTestMsg, setRagTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingRag, setTestingRag] = useState(false);
   const [showDriveOverride, setShowDriveOverride] = useState(false);
   const [overrideClientId, setOverrideClientId] = useState(gdrive.config.clientId);
   const [overrideApiKey, setOverrideApiKey] = useState(gdrive.config.apiKey);
 
   const handleSave = () => {
-    onSave(localConfig);
+    onSave({ ...localConfig, apiKey: '' });
+    rag.updateConfig({ ...ragDraft, apiKey: '' });
     setTestResult('Configuration saved to active session');
     setTimeout(() => {
       if (onClose) onClose();
     }, 700);
+  };
+
+  const handleFetchRagModels = async () => {
+    setFetchingModels(true);
+    setRagTestMsg(null);
+    try {
+      const effective: RagConfig = { ...ragDraft, apiKey: '' };
+      const models = await rag.fetchAvailableModels(effective);
+      setAvailableModels(models);
+      if (models.length === 0) {
+        setRagTestMsg({ ok: false, text: 'Server reachable, but no models returned from /v1/models.' });
+      } else {
+        rag.updateConfig(effective);
+        setRagTestMsg({ ok: true, text: `Discovered ${models.length} model(s). Click one below to select.` });
+      }
+    } catch (err) {
+      setRagTestMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Could not fetch models from embedding server.',
+      });
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const handleTestRag = async () => {
+    setTestingRag(true);
+    setRagTestMsg(null);
+    try {
+      const effective: RagConfig = { ...ragDraft, apiKey: '' };
+      const res = await rag.testEmbeddings(effective);
+      if (res.ok) {
+        rag.updateConfig(effective);
+        setRagTestMsg({
+          ok: true,
+          text: `Embeddings ready! ${res.dimensions}-dim vector (${res.model || effective.embeddingModel || 'server default'}).`,
+        });
+      } else {
+        setRagTestMsg({ ok: false, text: res.error || 'Embeddings probe failed.' });
+      }
+    } finally {
+      setTestingRag(false);
+    }
   };
 
   const handleTest = async () => {
@@ -81,11 +133,11 @@ export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: Co
           type="text"
           value={localConfig.baseUrl}
           onChange={(e) => updateConfig('baseUrl', e.target.value)}
-          placeholder="http://localhost:4000"
+          placeholder="/api/llm"
           style={styles.input}
         />
         <span style={styles.hint}>
-          AWS Proxy: /api/llm (server-side key) | LiteLLM: http://localhost:4000 | Ollama: http://localhost:11434/v1
+          Proxy: /api/llm (local .env.local LITELLM_API_KEY via Vite proxy | AWS SSM SecureString in prod)
         </span>
       </div>
 
@@ -95,20 +147,16 @@ export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: Co
           type="text"
           value={localConfig.model}
           onChange={(e) => updateConfig('model', e.target.value)}
-          placeholder="Leave blank to use AWS proxy default model"
+          placeholder="e.g. qwen-35b-hifi (or leave blank for AWS proxy default)"
           style={styles.input}
         />
       </div>
 
-      <div style={styles.field}>
-        <label style={styles.label}>API KEY (NOT NEEDED FOR /api/llm PROXY OR LOCAL SERVERS)</label>
-        <input
-          type="password"
-          value={localConfig.apiKey}
-          onChange={(e) => updateConfig('apiKey', e.target.value)}
-          placeholder="Managed server-side when using /api/llm"
-          style={styles.input}
-        />
+      <div style={styles.envAuthNotice}>
+        <span className="mosh-tag mosh-tag-green" style={{ fontSize: '9px' }}>ENV AUTH</span>
+        <span>
+          LLM &amp; RAG API tokens are injected server-side from <code>.env.local</code> (<code>LITELLM_API_KEY</code>) locally or AWS SSM SecureString in production — never entered or stored in browser UI.
+        </span>
       </div>
 
       <div style={styles.field}>
@@ -161,6 +209,107 @@ export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: Co
           {testResult}
         </div>
       )}
+
+      {/* RAG & Embeddings (oMLX / OpenAI-Compatible) */}
+      <div style={styles.driveSection}>
+        <div style={styles.driveHeader}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span className="mosh-tag mosh-tag-yellow">MISSION RAG</span>
+            <span style={styles.driveTitle}>EMBEDDINGS (oMLX / OPENAI-COMPATIBLE)</span>
+          </div>
+          <span className="mosh-tag mosh-tag-muted">
+            {rag.documents.length} INDEXED
+          </span>
+        </div>
+
+        <div style={styles.field}>
+          <label style={styles.label}>EMBEDDINGS BASE URL</label>
+          <input
+            type="text"
+            value={ragDraft.baseUrl}
+            onChange={(e) => setRagDraft({ ...ragDraft, baseUrl: e.target.value })}
+            placeholder="/api/llm"
+            style={styles.input}
+          />
+          <span style={styles.hint}>
+            Server-authenticated proxy: /api/llm (Vite → LITELLM_BASE_URL locally | Lambda → SSM in AWS)
+          </span>
+        </div>
+
+        <div style={styles.field}>
+          <label style={styles.label}>EMBEDDING MODEL ID (BLANK = AWS PROXY DEFAULT FOR /api/llm)</label>
+          <input
+            type="text"
+            value={ragDraft.embeddingModel}
+            onChange={(e) => setRagDraft({ ...ragDraft, embeddingModel: e.target.value })}
+            placeholder="e.g. bge-small-en-v1.5, qwen3-embedding, nomic-embed-text"
+            style={styles.input}
+          />
+        </div>
+
+        {availableModels.length > 0 && (
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            {availableModels.map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setRagDraft({ ...ragDraft, embeddingModel: m })}
+                className={`mosh-btn ${ragDraft.embeddingModel === m ? 'mosh-btn-primary' : ''}`}
+                style={{ padding: '3px 8px', fontSize: '10px' }}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div style={styles.field}>
+          <label style={styles.label}>OPTIONAL oMLX RERANK MODEL ID (/v1/rerank)</label>
+          <input
+            type="text"
+            value={ragDraft.rerankModel || ''}
+            onChange={(e) => setRagDraft({ ...ragDraft, rerankModel: e.target.value })}
+            placeholder="Optional (leave blank for Hybrid Vector + BM25 RRF)"
+            style={styles.input}
+          />
+        </div>
+
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            disabled={fetchingModels}
+            onClick={handleFetchRagModels}
+            className="mosh-btn"
+            style={{ padding: '6px 10px', fontSize: '11px' }}
+          >
+            {fetchingModels ? 'SCANNING...' : 'FETCH MODELS'}
+          </button>
+          <button
+            type="button"
+            disabled={testingRag}
+            onClick={handleTestRag}
+            className="mosh-btn mosh-btn-cyan"
+            style={{ padding: '6px 12px', fontSize: '11px' }}
+          >
+            {testingRag ? 'PROBING...' : 'TEST EMBEDDINGS'}
+          </button>
+        </div>
+
+        {ragTestMsg && (
+          <div
+            style={{
+              ...styles.testResult,
+              backgroundColor: ragTestMsg.ok
+                ? 'rgba(16, 232, 133, 0.15)'
+                : 'rgba(255, 42, 42, 0.15)',
+              borderColor: ragTestMsg.ok ? 'var(--mosh-green)' : 'var(--mosh-red)',
+              color: ragTestMsg.ok ? 'var(--mosh-green)' : 'var(--mosh-red)',
+            }}
+          >
+            {ragTestMsg.text}
+          </div>
+        )}
+      </div>
 
       {/* Google Drive OAuth 2.0 Uplink */}
       <div style={styles.driveSection}>
@@ -314,6 +463,17 @@ const styles: Record<string, React.CSSProperties> = {
     border: '1px solid var(--mosh-green)',
     fontSize: '11px',
     color: 'var(--mosh-green)',
+  },
+  envAuthNotice: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '8px 10px',
+    backgroundColor: 'var(--bg-inset)',
+    border: '1px solid var(--border-subtle)',
+    fontSize: '10px',
+    color: 'var(--text-muted)',
+    lineHeight: 1.4,
   },
   field: {
     display: 'flex',
