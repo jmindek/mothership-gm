@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import type { SavedGameSummary } from '../core/session';
 import { useGDrive } from './gdrive-context';
+import { useRag } from './rag-context';
 
 export interface UnifiedSaveEntry {
   id: string;
@@ -22,6 +23,7 @@ interface HomeScreenProps {
   onSyncSaveToDrive: (gameId: string) => void;
   onDeleteGame: (save: UnifiedSaveEntry) => void;
   onOpenConfig: () => void;
+  onOpenCodex: () => void;
   savedGames: SavedGameSummary[];
   resumingSaveId?: string | null;
 }
@@ -32,10 +34,12 @@ export function HomeScreen({
   onSyncSaveToDrive,
   onDeleteGame,
   onOpenConfig,
+  onOpenCodex,
   savedGames,
   resumingSaveId,
 }: HomeScreenProps) {
   const gdrive = useGDrive();
+  const rag = useRag();
 
   const unifiedSaves = useMemo<UnifiedSaveEntry[]>(() => {
     const byId = new Map<string, UnifiedSaveEntry>();
@@ -370,6 +374,13 @@ export function HomeScreen({
                 {gdrive.connected ? 'GDRIVE: LINKED' : 'GDRIVE: STANDBY'}
               </span>
             )}
+            <button
+              onClick={onOpenCodex}
+              className="mosh-btn mosh-btn-cyan"
+              style={{ padding: '6px 12px', fontSize: '11px' }}
+            >
+              [ WARDEN CODEX / RAG ({rag.documents.length}) ]
+            </button>
             <button
               onClick={onOpenConfig}
               className="mosh-btn"

@@ -1,9 +1,11 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { HomeScreen, type UnifiedSaveEntry } from './ui/home-screen';
 import { PdfAdventureUpload } from './ui/pdf-adventure-upload';
-import { CommandConsole } from './ui/command-console';
+import { CommandConsole, type ConsoleMessage } from './ui/command-console';
 import { ConfigPanel } from './ui/config';
+import { CodexPanel } from './ui/codex-panel';
 import { useGDrive } from './ui/gdrive-context';
+import { useRag } from './ui/rag-context';
 import { createShip } from './core/ship';
 import {
   createNewGame,
@@ -28,6 +30,7 @@ type AppView = 'home' | 'new-game-pdf' | 'console';
 
 export function App() {
   const gdrive = useGDrive();
+  const rag = useRag();
   const [view, setView] = useState<AppView>('home');
   const [game, setGame] = useState<GameState | null>(null);
   const [warden, setWarden] = useState<Warden | null>(null);
@@ -35,10 +38,9 @@ export function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [resumingSaveId, setResumingSaveId] = useState<string | null>(null);
   const [showConfigModal, setShowConfigModal] = useState(false);
+  const [showCodexModal, setShowCodexModal] = useState(false);
   const [savedGamesList, setSavedGamesList] = useState(listSavedGames());
-  const [wardenResponses, setWardenResponses] = useState<
-    { type: 'warden' | 'player' | 'system'; content: string; playerName?: string; timestamp?: number }[]
-  >([]);
+  const [wardenResponses, setWardenResponses] = useState<ConsoleMessage[]>([]);
 
   // Refresh saved games whenever returning home or saving
   const refreshSavedGames = useCallback(() => {
@@ -96,13 +98,16 @@ export function App() {
 
       setGame(loaded);
 
-      // Initialize Warden with the loaded adventure
-      const loadedWarden = new Warden(config);
+      // Initialize Warden with RAG retriever + restored recent dialogue turns
+      const loadedWarden = new Warden(config, { retriever: rag.retriever });
       loadedWarden.initialize(loaded.adventure || null);
+      if (loaded.playerActions && loaded.playerActions.length > 0) {
+        loadedWarden.restoreHistory(loaded.playerActions);
+      }
       setWarden(loadedWarden);
 
       // Reconstruct conversation history from stored actions
-      const history: { type: 'warden' | 'player' | 'system'; content: string; playerName?: string; timestamp?: number }[] = [];
+      const history: ConsoleMessage[] = [];
 
       history.push({
         type: 'warden',
@@ -131,7 +136,7 @@ export function App() {
       setWardenResponses(history);
       setView('console');
     },
-    [config, gdrive, refreshSavedGames],
+    [config, gdrive, rag.retriever, refreshSavedGames],
   );
 
   // Push a local save up to Google Drive from Home Screen
@@ -195,8 +200,8 @@ export function App() {
 
       setGame(newGame);
 
-      // Initialize Warden AI with the full module context
-      const newWarden = new Warden(config);
+      // Initialize Warden AI with Mission RAG retriever (module + Codex library)
+      const newWarden = new Warden(config, { retriever: rag.retriever });
       newWarden.initialize(adventure);
       setWarden(newWarden);
 
@@ -226,7 +231,7 @@ export function App() {
       // AC 4: Taken to the command console
       setView('console');
     },
-    [config, persistGame]
+    [config, persistGame, rag.retriever]
   );
 
   // Process player actions inside command console
@@ -256,7 +261,12 @@ export function App() {
 
         setWardenResponses((prev) => [
           ...prev,
-          { type: 'warden', content: result.response, timestamp: Date.now() },
+          {
+            type: 'warden',
+            content: result.response,
+            timestamp: Date.now(),
+            retrieval: result.retrieval,
+          },
         ]);
       } catch (error) {
         setWardenResponses((prev) => [
@@ -386,6 +396,7 @@ export function App() {
           onSyncSaveToDrive={handleSyncSaveToDrive}
           onDeleteGame={handleDeleteGame}
           onOpenConfig={() => setShowConfigModal(true)}
+          onOpenCodex={() => setShowCodexModal(true)}
           savedGames={savedGamesList}
           resumingSaveId={resumingSaveId}
         />
@@ -415,7 +426,19 @@ export function App() {
           onRepair={handleRepair}
           onUpdateCrewStress={handleUpdateCrewStress}
           onOpenConfig={() => setShowConfigModal(true)}
+          onOpenCodex={() => setShowCodexModal(true)}
           onReturnHome={() => setView('home')}
+        />
+      )}
+
+      {/* Global Warden Codex / RAG Modal */}
+      {showCodexModal && (
+        <CodexPanel
+          onClose={() => setShowCodexModal(false)}
+          onOpenConfig={() => {
+            setShowCodexModal(false);
+            setShowConfigModal(true);
+          }}
         />
       )}
 
@@ -454,7 +477,7 @@ const styles: Record<string, React.CSSProperties> = {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    zIndex: 1000,
+    zIndex: 950,
     padding: '20px',
   },
   modalCard: {

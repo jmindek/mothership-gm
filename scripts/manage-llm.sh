@@ -43,6 +43,8 @@ case "$ACTION" in
       exit 1
     fi
 
+    read -r -p "Optional embedding model ID for Mission RAG (e.g. openai/text-embedding-3-small, Enter to skip): " embed_model_id
+
     read -r -s -p "Upstream API key (stored encrypted as SSM SecureString): " api_key
     echo
     if [[ -z "$api_key" ]]; then
@@ -62,13 +64,21 @@ case "$ACTION" in
       --value "$model_id" \
       --overwrite >/dev/null
 
+    if [[ -n "$embed_model_id" ]]; then
+      aws ssm put-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
+        --name "${PREFIX}/embedding-model" \
+        --type String \
+        --value "$embed_model_id" \
+        --overwrite >/dev/null
+    fi
+
     aws ssm put-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
       --name "${PREFIX}/api-key" \
       --type SecureString \
       --value "$api_key" \
       --overwrite >/dev/null
 
-    echo "Updated ${PREFIX}/{base-url,model,api-key}."
+    echo "Updated ${PREFIX}/{base-url,model,api-key}${embed_model_id:+,embedding-model}."
     echo "Changes take effect within 60 seconds (Lambda config cache TTL)."
     ;;
   set-key)
@@ -96,20 +106,22 @@ case "$ACTION" in
   status)
     base_url="$(aws ssm get-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} --name "${PREFIX}/base-url" --query 'Parameter.Value' --output text 2>/dev/null || echo '(not set)')"
     model_id="$(aws ssm get-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} --name "${PREFIX}/model" --query 'Parameter.Value' --output text 2>/dev/null || echo '(not set)')"
+    embed_model_id="$(aws ssm get-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} --name "${PREFIX}/embedding-model" --query 'Parameter.Value' --output text 2>/dev/null || echo '(not set)')"
     if aws ssm get-parameter ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} --name "${PREFIX}/api-key" --query 'Parameter.Type' --output text >/dev/null 2>&1; then
       key_status="set (SecureString, hidden)"
     else
       key_status="(not set)"
     fi
     echo "SSM Prefix: ${PREFIX}"
-    echo "  base-url: ${base_url}"
-    echo "  model:    ${model_id}"
-    echo "  api-key:  ${key_status}"
+    echo "  base-url:        ${base_url}"
+    echo "  model:           ${model_id}"
+    echo "  embedding-model: ${embed_model_id}"
+    echo "  api-key:         ${key_status}"
     ;;
   clear)
     aws ssm delete-parameters ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} \
-      --names "${PREFIX}/base-url" "${PREFIX}/model" "${PREFIX}/api-key" >/dev/null
-    echo "Cleared ${PREFIX}/{base-url,model,api-key}. Proxy will return 503 until reconfigured."
+      --names "${PREFIX}/base-url" "${PREFIX}/model" "${PREFIX}/embedding-model" "${PREFIX}/api-key" >/dev/null
+    echo "Cleared ${PREFIX}/{base-url,model,embedding-model,api-key}. Proxy will return 503 until reconfigured."
     ;;
   *)
     usage

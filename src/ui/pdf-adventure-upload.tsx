@@ -1,7 +1,7 @@
-import React, { useState, useRef } from 'react';
-import { parsePdfAdventure } from '../adventures/pdf-parser';
+import React, { useState, useRef, useMemo } from 'react';
 import { PREGEN_CREW, generateQuickCrewSquad } from '../core/crew-generator';
 import { useGDrive } from './gdrive-context';
+import { useRag } from './rag-context';
 import type { Adventure, CrewMember } from '../types';
 
 interface PdfAdventureUploadProps {
@@ -11,10 +11,12 @@ interface PdfAdventureUploadProps {
 
 export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadProps) {
   const gdrive = useGDrive();
+  const rag = useRag();
   const [loading, setLoading] = useState(false);
   const [loadingStage, setLoadingStage] = useState<string>('ANALYZING MISSION DOSSIER...');
   const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
   const [parsedPageCount, setParsedPageCount] = useState<number | null>(null);
+  const [ragStatusBadge, setRagStatusBadge] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [extractedAdventure, setExtractedAdventure] = useState<Adventure | null>(null);
   const [shipName, setShipName] = useState('USC Nostromo');
@@ -23,6 +25,11 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
   const [crewMode, setCrewMode] = useState<'pregen' | 'quick-roll'>('pregen');
   const [crewList, setCrewList] = useState<CrewMember[]>(PREGEN_CREW);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const indexedModules = useMemo(
+    () => rag.documents.filter((d) => d.category === 'module'),
+    [rag.documents],
+  );
 
   const handleSelectPregen = () => {
     setCrewMode('pregen');
@@ -46,14 +53,66 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
     buffer: ArrayBuffer,
     meta: { provider: 'local' | 'gdrive'; fileName: string; fileId?: string; modifiedTime?: string },
   ) => {
-    setLoadingStage('EXTRACTING MISSION PAGES...');
-    const { adventure, pageCount } = await parsePdfAdventure(buffer, meta, (prog) => {
-      setProgress(prog);
-    });
-    setParsedPageCount(pageCount);
-    setExtractedAdventure(adventure);
-    if (adventure.standaloneScenarios && adventure.standaloneScenarios.length > 0) {
-      setSelectedScenarioId(adventure.standaloneScenarios[0].id);
+    setLoadingStage('EXTRACTING & INDEXING MISSION DOSSIER...');
+    setRagStatusBadge(null);
+    const result = await rag.ingestPdf(
+      buffer,
+      {
+        fileName: meta.fileName,
+        category: 'module',
+        provider: meta.provider,
+        driveFileId: meta.fileId,
+        modifiedTime: meta.modifiedTime,
+      },
+      (prog) => {
+        setLoadingStage(prog.message.toUpperCase());
+        setProgress({ current: prog.current, total: prog.total });
+      },
+    );
+
+    if (!result.adventure) {
+      throw new Error('Failed to build mission dossier from indexed PDF.');
+    }
+
+    setParsedPageCount(result.doc.pageCount);
+    setRagStatusBadge(
+      result.fromCache
+        ? `CODEX CACHE HIT (${result.doc.chunkCount} CHUNKS)`
+        : result.embedded
+        ? `INDEXED HYBRID (${result.doc.chunkCount} CHUNKS · ${result.doc.embeddingDimensions}D)`
+        : `INDEXED BM25 (${result.doc.chunkCount} CHUNKS)`,
+    );
+    setExtractedAdventure(result.adventure);
+    if (result.adventure.standaloneScenarios && result.adventure.standaloneScenarios.length > 0) {
+      setSelectedScenarioId(result.adventure.standaloneScenarios[0].id);
+    }
+  };
+
+  const handleSelectIndexedModule = async (docId: string) => {
+    setLoading(true);
+    setLoadingStage('LOADING CACHED MODULE FROM CODEX VECTOR STORE...');
+    setError(null);
+    setProgress(null);
+    try {
+      const doc = rag.documents.find((d) => d.id === docId);
+      const adventure = await rag.reconstructAdventure(docId);
+      if (!adventure) {
+        throw new Error('Could not reconstruct module from local Codex.');
+      }
+      setParsedPageCount(doc?.pageCount ?? adventure.source?.pageCount ?? null);
+      setRagStatusBadge(
+        doc?.embeddingDimensions
+          ? `CODEX LIBRARY (${doc.chunkCount} CHUNKS · ${doc.embeddingDimensions}D)`
+          : `CODEX LIBRARY (${doc?.chunkCount ?? 0} CHUNKS · BM25)`,
+      );
+      setExtractedAdventure(adventure);
+      if (adventure.standaloneScenarios && adventure.standaloneScenarios.length > 0) {
+        setSelectedScenarioId(adventure.standaloneScenarios[0].id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load indexed module.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -164,9 +223,67 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
           </p>
         </header>
 
-        {/* Upload Dropzone & Google Drive Import */}
+        {/* Module Sources: 1. Codex Library (when populated) -> 2. Google Drive -> 3. Local PDF */}
         {!extractedAdventure && (
           <>
+            {indexedModules.length > 0 && (
+              <div style={styles.codexModulesBox}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                  <span className="mosh-tag mosh-tag-green">CODEX LIBRARY</span>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
+                    DEPLOY AN INDEXED MODULE ({indexedModules.length})
+                  </span>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                  {indexedModules.map((mod) => (
+                    <button
+                      key={mod.id}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleSelectIndexedModule(mod.id)}
+                      style={styles.codexModuleBtn}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: '12px', color: 'var(--mosh-yellow)', textAlign: 'left' }}>
+                        {mod.title}
+                      </div>
+                      <div style={{ fontSize: '10px', color: 'var(--text-muted)', textAlign: 'left' }}>
+                        {mod.pageCount}p · {mod.chunkCount} chunks ·{' '}
+                        {mod.embeddingDimensions ? `${mod.embeddingDimensions}D vector` : 'BM25'}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {gdrive.configured && (
+              <div style={styles.driveImportBar}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="mosh-tag mosh-tag-cyan">OAUTH 2.0 // DRIVE.FILE</span>
+                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
+                      IMPORT FROM GOOGLE DRIVE
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                    {gdrive.connected
+                      ? `Linked as ${gdrive.userProfile?.emailAddress || 'Google Drive'}. Pick a PDF directly via Google Picker (least-privilege access).`
+                      : 'Authorize Google Drive to pick an existing Mothership PDF directly into your browser without downloading it first.'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={loading || gdrive.busy}
+                  onClick={handleImportFromGoogleDrive}
+                  className="mosh-btn mosh-btn-cyan"
+                  style={{ padding: '10px 16px', fontSize: '11px', whiteSpace: 'nowrap' }}
+                >
+                  {loading || gdrive.busy ? 'LINKING DRIVE...' : 'PICK PDF FROM GOOGLE DRIVE'}
+                </button>
+              </div>
+            )}
+
             <div
               onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
               onDragLeave={() => setIsDragging(false)}
@@ -224,34 +341,6 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
                 </button>
               )}
             </div>
-
-            {gdrive.configured && (
-              <div style={styles.driveImportBar}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span className="mosh-tag mosh-tag-cyan">OAUTH 2.0 // DRIVE.FILE</span>
-                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                      IMPORT FROM GOOGLE DRIVE
-                    </span>
-                  </div>
-                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                    {gdrive.connected
-                      ? `Linked as ${gdrive.userProfile?.emailAddress || 'Google Drive'}. Pick a PDF directly via Google Picker (least-privilege access).`
-                      : 'Authorize Google Drive to pick an existing Mothership PDF directly into your browser without downloading it first.'}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={loading || gdrive.busy}
-                  onClick={handleImportFromGoogleDrive}
-                  className="mosh-btn mosh-btn-cyan"
-                  style={{ padding: '10px 16px', fontSize: '11px', whiteSpace: 'nowrap' }}
-                >
-                  {loading || gdrive.busy ? 'LINKING DRIVE...' : 'PICK PDF FROM GOOGLE DRIVE'}
-                </button>
-              </div>
-            )}
           </>
         )}
 
@@ -268,6 +357,9 @@ export function PdfAdventureUpload({ onComplete, onCancel }: PdfAdventureUploadP
             <div style={styles.readyHeader}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <span className="mosh-tag mosh-tag-green">MODULE PARSED</span>
+                {ragStatusBadge && (
+                  <span className="mosh-tag mosh-tag-cyan">{ragStatusBadge}</span>
+                )}
                 <span style={{ fontWeight: 700, fontSize: '13px' }}>
                   {extractedAdventure.title}
                 </span>
@@ -680,6 +772,22 @@ const styles: Record<string, React.CSSProperties> = {
     backgroundColor: 'var(--bg-hull)',
     border: '1px solid var(--border-medium)',
     borderLeft: '3px solid var(--mosh-cyan)',
+  },
+  codexModulesBox: {
+    padding: '16px 20px',
+    backgroundColor: 'var(--bg-hull)',
+    border: '1px solid var(--border-medium)',
+    borderLeft: '3px solid var(--mosh-green)',
+  },
+  codexModuleBtn: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+    padding: '10px 12px',
+    backgroundColor: 'var(--bg-card)',
+    border: '1px solid var(--border-subtle)',
+    cursor: 'pointer',
+    fontFamily: 'var(--font-mono)',
   },
   errorBanner: {
     padding: '12px 16px',

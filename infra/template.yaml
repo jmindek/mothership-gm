@@ -191,19 +191,24 @@ Resources:
           async function loadConfig() {
             const now = Date.now();
             if (cache.cfg && now < cache.exp) return cache.cfg;
-            const names = [`${PREFIX}/base-url`, `${PREFIX}/model`, `${PREFIX}/api-key`];
+            const names = [`${PREFIX}/base-url`, `${PREFIX}/model`, `${PREFIX}/embedding-model`, `${PREFIX}/api-key`];
             const res = await ssm.send(new GetParametersCommand({ Names: names, WithDecryption: true }));
             const map = Object.fromEntries((res.Parameters || []).map((p) => [p.Name, (p.Value || '').trim()]));
             const baseUrl = (map[`${PREFIX}/base-url`] || '').replace(/\/+$/, '');
             const model = map[`${PREFIX}/model`] || '';
+            const embeddingModel = map[`${PREFIX}/embedding-model`] || '';
             const apiKey = map[`${PREFIX}/api-key`] || '';
             if (!baseUrl.startsWith('https://') || !apiKey) return null;
-            cache = { exp: now + 60000, cfg: { baseUrl, model, apiKey } };
+            cache = { exp: now + 60000, cfg: { baseUrl, model, embeddingModel, apiKey } };
             return cache.cfg;
           }
           function completionsUrl(baseUrl) {
             if (baseUrl.endsWith('/chat/completions')) return baseUrl;
             return baseUrl.endsWith('/v1') ? `${baseUrl}/chat/completions` : `${baseUrl}/v1/chat/completions`;
+          }
+          function embeddingsUrl(baseUrl) {
+            if (baseUrl.endsWith('/embeddings')) return baseUrl;
+            return baseUrl.endsWith('/v1') ? `${baseUrl}/embeddings` : `${baseUrl}/v1/embeddings`;
           }
           exports.handler = async (event) => {
             const method = (event.requestContext?.http?.method || '').toUpperCase();
@@ -213,7 +218,34 @@ Resources:
             if (method === 'GET' && (path === '/api/llm/v1/models' || path === '/api/llm/models')) {
               let host = 'configured';
               try { host = new URL(cfg.baseUrl).hostname; } catch {}
-              return json(200, { object: 'list', proxy: true, provider: host, defaultModel: cfg.model, data: cfg.model ? [{ id: cfg.model, object: 'model' }] : [] });
+              const models = [];
+              if (cfg.model) models.push({ id: cfg.model, object: 'model' });
+              if (cfg.embeddingModel && cfg.embeddingModel !== cfg.model) models.push({ id: cfg.embeddingModel, object: 'model' });
+              return json(200, { object: 'list', proxy: true, provider: host, defaultModel: cfg.model, defaultEmbeddingModel: cfg.embeddingModel, data: models });
+            }
+            if (method === 'POST' && path === '/api/llm/v1/embeddings') {
+              const raw = event.isBase64Encoded ? Buffer.from(event.body || '', 'base64').toString('utf8') : (event.body || '');
+              if (Buffer.byteLength(raw, 'utf8') > MAX_BYTES) return json(413, { error: 'Payload exceeds 512 KB.' });
+              let input;
+              try { input = JSON.parse(raw); } catch { return json(400, { error: 'Invalid JSON.' }); }
+              if (input.input === undefined || input.input === null) return json(400, { error: 'input required.' });
+              const model = (typeof input.model === 'string' && input.model.trim()) ? input.model.trim() : cfg.embeddingModel;
+              if (!model) return json(400, { error: 'No embedding model configured. Set embedding-model via scripts/manage-llm.sh or pass model.' });
+              try {
+                const up = await fetch(embeddingsUrl(cfg.baseUrl), {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.apiKey}` },
+                  body: JSON.stringify({ model, input: input.input }),
+                });
+                return {
+                  statusCode: up.status,
+                  headers: { 'content-type': up.headers.get('content-type') || 'application/json', 'cache-control': 'no-store' },
+                  body: await up.text(),
+                };
+              } catch (err) {
+                console.error('Upstream Embeddings error:', err.name || 'Error');
+                return json(502, { error: 'Upstream embeddings provider unreachable.' });
+              }
             }
             if (method === 'POST' && path === '/api/llm/v1/chat/completions') {
               const raw = event.isBase64Encoded ? Buffer.from(event.body || '', 'base64').toString('utf8') : (event.body || '');

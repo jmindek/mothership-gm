@@ -1,13 +1,25 @@
-import type { GameState, Adventure, CrewMember, Ship } from '../types';
+import type { GameState, Adventure } from '../types';
+import type { RagSearchResult } from '../rag/types';
+import type { WardenTurnRetrievalResult } from '../rag/retriever';
 
 // ─── Warden Prompt Templates ─────────────────────────────────────────────────
 
+export interface SystemPromptOptions {
+  /** When true, omit raw adventure.sourceText from the system prompt because relevant excerpts are retrieved ephemerally per turn via RAG. */
+  ragEnabled?: boolean;
+}
+
+const LEGACY_FALLBACK_MAX_CHARS = 24_000;
+
 /**
- * Build the system prompt for the Warden AI.
+ * Build the pinned system prompt for the Warden AI.
  */
-export function buildSystemPrompt(adventure: Adventure | null): string {
+export function buildSystemPrompt(
+  adventure: Adventure | null,
+  options: SystemPromptOptions = {},
+): string {
   const selectedScen = adventure?.standaloneScenarios?.find(
-    (s) => s.id === adventure?.selectedScenarioId
+    (s) => s.id === adventure?.selectedScenarioId,
   );
 
   const scenarioTarget = selectedScen
@@ -21,10 +33,22 @@ Setting: ${adventure.setting}
 ${scenarioTarget}`
     : 'You are generating a procedural adventure based on player input.';
 
-  // GM-only reference material (e.g. a loaded module PDF). Never reveal verbatim.
-  const sourceContext = adventure?.sourceText
-    ? `\n\nREFERENCE MATERIAL (GM-ONLY, CONFIDENTIAL):\nYou are running the module from this source text. Use it to set scenes, run NPCs and encounters, and respect its plot and locations. NEVER quote this text verbatim to players, NEVER reveal hidden info, secrets, stat blocks, maps, or anything the players have not discovered. Distill it into in-world narration only.\n\n${adventure.sourceText}`
-    : '';
+  // When RAG is active, do NOT stuff the full raw PDF into the system prompt;
+  // relevant module + world/rulebook excerpts arrive ephemerally each turn.
+  let sourceContext = '';
+  if (options.ragEnabled) {
+    sourceContext = `\n\nRETRIEVAL-GROUNDED REFERENCE PROTOCOL (GM-ONLY, CONFIDENTIAL):
+Relevant excerpts from the active adventure module, Mothership rulebooks, bestiaries, and world lore are supplied dynamically per turn inside [RETRIEVED GM CONTEXT] blocks.
+- Ground locations, NPCs, monster stats, hazards, and Mothership rules in those excerpts.
+- NEVER quote GM reference blocks verbatim to players, and NEVER reveal secrets, traps, maps, or monster stats the crew has not discovered in-world.
+- Distill retrieved facts into atmospheric sci-fi horror narration only.`;
+  } else if (adventure?.sourceText) {
+    const excerpt =
+      adventure.sourceText.length > LEGACY_FALLBACK_MAX_CHARS
+        ? `${adventure.sourceText.slice(0, LEGACY_FALLBACK_MAX_CHARS)}\n[...truncated; enable Mission RAG / Codex indexing for full module search...]`
+        : adventure.sourceText;
+    sourceContext = `\n\nREFERENCE MATERIAL (GM-ONLY, CONFIDENTIAL):\nYou are running the module from this source text. Use it to set scenes, run NPCs and encounters, and respect its plot and locations. NEVER quote this text verbatim to players, NEVER reveal hidden info, secrets, stat blocks, maps, or anything the players have not discovered. Distill it into in-world narration only.\n\n${excerpt}`;
+  }
 
   return `You are the Warden — the AI Game Master for the Mothership RPG, a sci-fi horror tabletop game.
 
@@ -56,6 +80,42 @@ ${adventureContext}
 ${sourceContext}
 
 Be creative, be scary, be fair. The crew is counting on you.`;
+}
+
+function formatRagExcerpt(item: RagSearchResult): string {
+  const pageTag = item.chunk.page !== undefined ? `p.${item.chunk.page}` : 'text';
+  const headingTag = item.chunk.heading ? ` | ${item.chunk.heading}` : '';
+  const scenTag = item.chunk.scenarioId ? ` | ${item.chunk.scenarioId}` : '';
+  return `--- [${item.doc.title} (${item.doc.category.toUpperCase()}) | ${pageTag}${headingTag}${scenTag}] ---\n${item.chunk.text}`;
+}
+
+/**
+ * Build the ephemeral per-turn GM context message from retrieved RAG chunks.
+ * Injected only for the active LLM call — never persisted into conversation history.
+ */
+export function buildRagContextMessage(retrieval: WardenTurnRetrievalResult): string | null {
+  if (retrieval.allResults.length === 0) return null;
+
+  const sections: string[] = [
+    '[RETRIEVED GM CONTEXT — CONFIDENTIAL WARDEN EYES ONLY]',
+    'Use these retrieved module and world/rulebook excerpts to adjudicate the current player action accurately. Never expose hidden GM information directly.',
+  ];
+
+  if (retrieval.moduleResults.length > 0) {
+    sections.push(
+      '\n## ACTIVE MODULE DETAILS\n' +
+        retrieval.moduleResults.map(formatRagExcerpt).join('\n\n'),
+    );
+  }
+
+  if (retrieval.codexResults.length > 0) {
+    sections.push(
+      '\n## WORLD, RULES & BESTIARY REFERENCE\n' +
+        retrieval.codexResults.map(formatRagExcerpt).join('\n\n'),
+    );
+  }
+
+  return sections.join('\n');
 }
 
 /**

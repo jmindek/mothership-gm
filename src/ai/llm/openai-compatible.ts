@@ -41,6 +41,25 @@ function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.trim().replace(/\/+$/, '');
 }
 
+function buildChatCompletionsUrl(baseUrl: string): string {
+  const base = normalizeBaseUrl(baseUrl);
+  if (base.endsWith('/chat/completions')) return base;
+  if (base.endsWith('/v1')) return `${base}/chat/completions`;
+  return `${base}/v1/chat/completions`;
+}
+
+function buildModelsListUrl(baseUrl: string): string {
+  const base = normalizeBaseUrl(baseUrl);
+  if (base.endsWith('/models')) return base;
+  if (base.endsWith('/v1')) return `${base}/models`;
+  return `${base}/v1/models`;
+}
+
+function isAwsLlmProxy(baseUrl: string): boolean {
+  const clean = normalizeBaseUrl(baseUrl);
+  return clean === '/api/llm' || clean.startsWith('/api/llm/');
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
@@ -49,8 +68,9 @@ async function sha256Hex(text: string): Promise<string> {
     .join('');
 }
 
-// Defaults to the server-side /api/llm proxy when hosted on AWS (API key stays
-// in SSM Parameter Store), or local LiteLLM when running on localhost.
+// Defaults to the same-origin /api/llm proxy in BOTH environments:
+// - Hosted AWS: CloudFront OAC -> LlmProxyFunction (API key stays in SSM SecureString)
+// - Local dev:  Vite server proxy -> LITELLM_BASE_URL (API key stays in .env.local LITELLM_API_KEY)
 export const DEFAULT_LITELLM_CONFIG: LLMConfig = isHostedOrigin()
   ? {
       baseUrl: '/api/llm',
@@ -60,7 +80,7 @@ export const DEFAULT_LITELLM_CONFIG: LLMConfig = isHostedOrigin()
       maxTokens: 2048,
     }
   : {
-      baseUrl: 'http://localhost:4000',
+      baseUrl: '/api/llm',
       model: 'qwen-35b-hifi',
       apiKey: '',
       temperature: 0.7,
@@ -74,9 +94,8 @@ export async function generate(
   config: LLMConfig,
   messages: LLMMessage[],
 ): Promise<LLMResponse> {
-  const base = normalizeBaseUrl(config.baseUrl);
-  const url = `${base}/v1/chat/completions`;
-  const useProxy = isServerProxyUrl(base);
+  const url = buildChatCompletionsUrl(config.baseUrl);
+  const useAwsProxy = isAwsLlmProxy(config.baseUrl);
 
   const body = {
     model: config.model,
@@ -90,7 +109,7 @@ export async function generate(
     'Content-Type': 'application/json',
   };
 
-  if (useProxy) {
+  if (useAwsProxy) {
     // Required by CloudFront OAC (SigV4) for POST requests to AWS_IAM Lambda URLs
     headers['x-amz-content-sha256'] = await sha256Hex(payload);
   } else if (config.apiKey) {
@@ -126,10 +145,9 @@ export async function generate(
  */
 export async function isAvailable(config: LLMConfig): Promise<boolean> {
   try {
-    const base = normalizeBaseUrl(config.baseUrl);
-    const url = `${base}/v1/models`;
+    const url = buildModelsListUrl(config.baseUrl);
     const headers: Record<string, string> = {};
-    if (!isServerProxyUrl(base) && config.apiKey) {
+    if (!isAwsLlmProxy(config.baseUrl) && config.apiKey) {
       headers['Authorization'] = `Bearer ${config.apiKey}`;
     }
     const response = await fetch(url, { headers });
