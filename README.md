@@ -66,7 +66,7 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 - **Mothership 1e Tactical Mechanics**:
   - 4 Core Classes: Marine, Scientist, Android, Teamster.
   - Live Stress tracking with visual warning thresholds and Panic Checks (1d20).
-  - Integrated Tactical Dice Tray: d100 Stat checks (with double-digit criticals) and 2d6.
+  - Integrated Tactical Dice Tray: Mothership 1e `d100` roll-under Stat/Skill checks (`00–99`, doubles-only criticals), `1d10` damage/table rolls, and `1d20` Panic Checks.
   - Ship system integrity gauges and damage telemetry.
 - **Warden Tactical Terminal**: Encrypted narrative communications log with ambient styling, quick tactical prompt chips, and instant manual quick-saving to local storage.
 - **Save Management**: Resume past expeditions with restored crew vitals, adventure progress, and dialogue logs—stored locally or synced to your own Google Drive (`Mothership GM/saves/`).

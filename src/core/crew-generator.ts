@@ -7,7 +7,7 @@ export const PREGEN_CREW: CrewMember[] = [
     id: 'crew-pregen-1',
     name: 'Sgt. Vance',
     role: 'MARINE',
-    stats: { STRENGTH: 2, DEXTERITY: 2, INTELLIGENCE: 1, PSYCH: 1 },
+    stats: { STRENGTH: 45, DEXTERITY: 40, INTELLIGENCE: 30, PSYCH: 35 },
     skills: {
       ATHLETICS: 1, COMBAT: 2, ENGINEERING: 0, PILOTING: 0,
       COMPUTERS: 0, SCIENCE: 0, MEDICINE: 0, NAVIGATION: 0,
@@ -28,7 +28,7 @@ export const PREGEN_CREW: CrewMember[] = [
     id: 'crew-pregen-2',
     name: 'Dr. Aris',
     role: 'SCIENTIST',
-    stats: { STRENGTH: 1, DEXTERITY: 1, INTELLIGENCE: 3, PSYCH: 2 },
+    stats: { STRENGTH: 30, DEXTERITY: 30, INTELLIGENCE: 50, PSYCH: 40 },
     skills: {
       ATHLETICS: 0, COMBAT: 0, ENGINEERING: 0, PILOTING: 0,
       COMPUTERS: 1, SCIENCE: 2, MEDICINE: 2, NAVIGATION: 0,
@@ -49,7 +49,7 @@ export const PREGEN_CREW: CrewMember[] = [
     id: 'crew-pregen-3',
     name: 'Unit 7-K',
     role: 'ANDROID',
-    stats: { STRENGTH: 2, DEXTERITY: 2, INTELLIGENCE: 2, PSYCH: 1 },
+    stats: { STRENGTH: 40, DEXTERITY: 40, INTELLIGENCE: 45, PSYCH: 30 },
     skills: {
       ATHLETICS: 0, COMBAT: 0, ENGINEERING: 2, PILOTING: 1,
       COMPUTERS: 2, SCIENCE: 1, MEDICINE: 0, NAVIGATION: 1,
@@ -70,7 +70,7 @@ export const PREGEN_CREW: CrewMember[] = [
     id: 'crew-pregen-4',
     name: 'Cole',
     role: 'TEAMSTER',
-    stats: { STRENGTH: 2, DEXTERITY: 2, INTELLIGENCE: 1, PSYCH: 2 },
+    stats: { STRENGTH: 45, DEXTERITY: 35, INTELLIGENCE: 35, PSYCH: 40 },
     skills: {
       ATHLETICS: 1, COMBAT: 0, ENGINEERING: 1, PILOTING: 2,
       COMPUTERS: 0, SCIENCE: 0, MEDICINE: 0, NAVIGATION: 1,
@@ -182,30 +182,53 @@ export function generateQuickCrewMember(role: CrewRole, index: number): CrewMemb
     ? pickRandom(ANDROID_DESIGNATIONS)
     : `${pickRandom(FIRST_NAMES)} ${pickRandom(LAST_NAMES)}`;
 
-  // Roll stats (0-3 scale mapped to role strengths)
+  // Roll Mothership 1e percentile stats: 2d10 + 25 plus class modifiers
+  const rollBaseStat = () =>
+    Math.floor(Math.random() * 10) + 1 + Math.floor(Math.random() * 10) + 1 + 25;
+
   let stats: Record<StatName, StatValue>;
   let loadout: string;
   let maxWounds = 2;
 
   switch (role) {
     case 'MARINE':
-      stats = { STRENGTH: 2, DEXTERITY: 2, INTELLIGENCE: 1, PSYCH: 1 };
+      stats = {
+        STRENGTH: rollBaseStat() + 10,
+        DEXTERITY: rollBaseStat(),
+        INTELLIGENCE: rollBaseStat() - 5,
+        PSYCH: rollBaseStat(),
+      };
       loadout = pickRandom(MARINE_LOADOUTS);
       maxWounds = 3;
       break;
     case 'SCIENTIST':
-      stats = { STRENGTH: 1, DEXTERITY: 1, INTELLIGENCE: 3, PSYCH: 2 };
+      stats = {
+        STRENGTH: rollBaseStat() - 5,
+        DEXTERITY: rollBaseStat(),
+        INTELLIGENCE: rollBaseStat() + 10,
+        PSYCH: rollBaseStat() + 5,
+      };
       loadout = pickRandom(SCIENTIST_LOADOUTS);
       maxWounds = 2;
       break;
     case 'ANDROID':
-      stats = { STRENGTH: 2, DEXTERITY: 2, INTELLIGENCE: 2, PSYCH: 1 };
+      stats = {
+        STRENGTH: rollBaseStat() + 5,
+        DEXTERITY: rollBaseStat() + 5,
+        INTELLIGENCE: rollBaseStat() + 10,
+        PSYCH: rollBaseStat() - 10,
+      };
       loadout = pickRandom(ANDROID_LOADOUTS);
       maxWounds = 3;
       break;
     case 'TEAMSTER':
     default:
-      stats = { STRENGTH: 2, DEXTERITY: 2, INTELLIGENCE: 1, PSYCH: 2 };
+      stats = {
+        STRENGTH: rollBaseStat() + 5,
+        DEXTERITY: rollBaseStat() + 5,
+        INTELLIGENCE: rollBaseStat() + 5,
+        PSYCH: rollBaseStat() + 5,
+      };
       loadout = pickRandom(TEAMSTER_LOADOUTS);
       maxWounds = 2;
       break;

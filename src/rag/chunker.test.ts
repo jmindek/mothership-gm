@@ -44,4 +44,27 @@ describe('RAG structure-aware chunker', () => {
     expect(reactorChunk?.heading).toBe('Reactor Safety');
     expect(reactorChunk?.tokenEstimate).toBeGreaterThan(0);
   });
+
+  it('does not let mid-sentence cross-references like "(see Scenario 2)" corrupt Scenario 1 chunk tags', () => {
+    const raw = [
+      '--- [PAGE 4] ---',
+      'Scenario 1: Distress Signals',
+      'GRETA BASE',
+      'The armored APC can drive the crew to Heron Station (see Scenario 2) or the mountains (in Scenario 3).',
+      '--- [PAGE 7] ---',
+      'GARAGE',
+      'Inside the garage, an infected colonist is frantically digging a pit in the concrete floor.',
+      '--- [PAGE 16] ---',
+      'Scenario 2: Heron Station',
+      'REACTOR BAY',
+      'The Heron Station reactor hums quietly.',
+    ].join('\n');
+
+    const chunks = chunkDocumentText('doc-abh', raw, { targetChars: 400, overlapChars: 40 });
+    const garageChunk = chunks.find((c) => c.text.includes('digging a pit'));
+    const reactorChunk = chunks.find((c) => c.text.includes('Heron Station reactor'));
+
+    expect(garageChunk?.scenarioId).toBe('scenario-1');
+    expect(reactorChunk?.scenarioId).toBe('scenario-2');
+  });
 });

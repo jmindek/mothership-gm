@@ -64,4 +64,46 @@ describe('openai-compatible LLM adapter', () => {
     expect(url).toBe('/api/llm/v1/models');
     expect(init.headers['Authorization']).toBeUndefined();
   });
+
+  it('strips <think> blocks and flags exhaustedInReasoning when content is empty', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              message: { content: '<think>checking module room 2</think>The corridor is quiet.' },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              message: { content: '', reasoning_content: 'long chain of thought cut off...' },
+              finish_reason: 'length',
+            },
+          ],
+        }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const stripped = await generate(
+      { baseUrl: '/api/llm', model: 'qwen-35b-hifi' },
+      [{ role: 'user', content: 'Look around' }],
+    );
+    expect(stripped.content).toBe('The corridor is quiet.');
+    expect(stripped.exhaustedInReasoning).toBe(false);
+
+    const exhausted = await generate(
+      { baseUrl: '/api/llm', model: 'qwen-35b-hifi' },
+      [{ role: 'user', content: 'Scan corridor' }],
+    );
+    expect(exhausted.content).toBe('');
+    expect(exhausted.exhaustedInReasoning).toBe(true);
+  });
 });

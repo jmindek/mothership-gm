@@ -3,16 +3,18 @@ import { rollStress } from './dice';
 
 // ─── Stress Management ───────────────────────────────────────────────────────
 
+export const MAX_STRESS = 20;
+
 /**
- * Add stress to a crew member.
- * Returns updated crew member and whether a stress check was triggered.
+ * Add stress to a crew member (Mothership 1e cap: 20).
+ * Returns updated crew member and an optional stress check result.
  */
 export function addStress(
   crew: CrewMember,
   amount: number,
 ): { crew: CrewMember; stressCheck?: StressCheckResult } {
-  const newStress = Math.min(10, crew.stress + amount);
-  const updated = { ...crew, stress: newStress };
+  const newStress = Math.min(MAX_STRESS, crew.stress + amount);
+  const updated = { ...crew, stress: newStress, sanity: Math.max(0, MAX_STRESS - newStress) };
 
   // Trigger stress check when stress increases
   const stressCheck = rollStress(newStress);
@@ -59,16 +61,16 @@ export function applyBreakdown(crew: CrewMember): CrewMember {
   ];
   const compulsion = compulsions[Math.floor(Math.random() * compulsions.length)];
 
+  const currentVal = crew.stats[lowestStat.name];
+  const penalty = currentVal > 5 ? 5 : 1;
+
   return {
     ...crew,
     isBreakdown: true,
     compulsion,
     stats: {
       ...crew.stats,
-      [lowestStat.name]: Math.max(
-        0,
-        crew.stats[lowestStat.name] - 1,
-      ),
+      [lowestStat.name]: Math.max(0, currentVal - penalty),
     },
   };
 }

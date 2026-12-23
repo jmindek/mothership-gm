@@ -355,12 +355,30 @@ export async function reembedDocument(
   const existing = await store.getDocument(docId);
   if (!existing) return null;
 
-  const chunks = await store.getChunksByDocIds([docId]);
-  chunks.sort((a, b) => a.index - b.index);
+  const existingChunks = await store.getChunksByDocIds([docId]);
+  existingChunks.sort((a, b) => a.index - b.index);
+
+  // Re-chunk from stored page text so improved scenario-boundary & heading detection
+  // takes effect immediately when clicking RE-EMBED in Codex Library.
+  let lastPage: number | undefined;
+  const parts: string[] = [];
+  for (const chunk of existingChunks) {
+    if (chunk.page !== undefined && chunk.page !== lastPage) {
+      parts.push(`\n--- [PAGE ${chunk.page}] ---\n`);
+      lastPage = chunk.page;
+    }
+    parts.push(chunk.text);
+  }
+  const reconstructedText = parts.join('\n\n');
+  const chunks: RagEmbeddedChunk[] =
+    reconstructedText.trim().length > 0
+      ? chunkDocumentText(docId, reconstructedText)
+      : existingChunks;
 
   const embedOut = await embedChunksBestEffort(chunks, config, onProgress, createProvider);
   const updatedDoc: RagDocumentMeta = {
     ...existing,
+    chunkCount: embedOut.embeddedChunks.length,
     embeddingModel: embedOut.embeddingModel,
     embeddingDimensions: embedOut.embeddingDimensions,
     indexedAt: Date.now(),

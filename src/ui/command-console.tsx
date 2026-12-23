@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import type { GameState, ShipSystemName } from '../types';
 import type { WardenTurnRetrievalResult } from '../rag/retriever';
+import { formatD100, isD100Double, normalizeStatToD100 } from '../core/dice';
+import { MAX_STRESS } from '../core/stress';
 import { useRag } from './rag-context';
 
 export interface ConsoleMessage {
@@ -15,6 +17,8 @@ interface CommandConsoleProps {
   game: GameState;
   wardenResponses: ConsoleMessage[];
   isProcessing: boolean;
+  showSuggestedOptions?: boolean;
+  onToggleSuggestedOptions?: () => void;
   onAction: (action: string) => void;
   onSave: () => void;
   onCloudSync?: () => void;
@@ -24,6 +28,8 @@ interface CommandConsoleProps {
   onExport: () => void;
   onRepair: (system: ShipSystemName) => void;
   onUpdateCrewStress: (crewId: string, delta: number) => void;
+  onVoluntaryPanic?: (crewId: string) => string | null;
+  onClearCrewCondition?: (crewId: string, condition: string) => void;
   onOpenConfig: () => void;
   onOpenCodex: () => void;
   onReturnHome: () => void;
@@ -33,6 +39,8 @@ export function CommandConsole({
   game,
   wardenResponses,
   isProcessing,
+  showSuggestedOptions = false,
+  onToggleSuggestedOptions,
   onAction,
   onSave,
   onCloudSync,
@@ -42,6 +50,8 @@ export function CommandConsole({
   onExport,
   onRepair,
   onUpdateCrewStress,
+  onVoluntaryPanic,
+  onClearCrewCondition,
   onOpenConfig,
   onOpenCodex,
   onReturnHome,
@@ -76,53 +86,48 @@ export function CommandConsole({
     setTimeout(() => setSaveToast(false), 2500);
   };
 
-  // Tactical Dice Roller Handlers
+  // Tactical Dice Roller Handlers (Mothership 1e: d100 roll-under, 1d10 damage/tables, 1d20 Panic)
   const rollD100 = (statName?: string, target?: number) => {
-    const roll = Math.floor(Math.random() * 100) + 1;
-    const isDouble = roll % 11 === 0 || roll === 100;
-    const critText = isDouble ? ' [CRITICAL!]' : '';
-    let resultMsg = `DICE // Rolled d100: [ ${roll} ]${critText}`;
+    const roll = Math.floor(Math.random() * 100); // 00–99
+    const formatted = formatD100(roll);
+    const isDouble = isD100Double(roll);
+    const critText = isDouble ? ' [DOUBLES -> CRITICAL!]' : '';
+    let resultMsg = `DICE // Rolled d100: [ ${formatted} ]${critText}`;
     if (statName && target !== undefined) {
-      const success = roll <= target;
-      resultMsg += ` vs ${statName} (${target}) &rarr; ${success ? 'SUCCESS' : 'FAILURE'}`;
+      const success = roll === 0 ? true : roll === 99 ? false : roll < target;
+      const label = isDouble
+        ? success
+          ? 'CRITICAL SUCCESS'
+          : 'CRITICAL FAILURE'
+        : success
+        ? 'SUCCESS'
+        : 'FAILURE';
+      resultMsg += ` vs ${statName} (${target}) → ${label}`;
     }
     setDiceLog(resultMsg);
-    onAction(`[SURVIVOR ROLLED D100]: ${roll}${critText}`);
+    onAction(`[SURVIVOR ROLLED D100]: ${formatted}${critText}`);
   };
 
-  const rollPanic = (crewName: string, stress: number) => {
+  const rollPanic = (crewId: string, crewName: string, stress: number) => {
+    if (onVoluntaryPanic) {
+      const summary = onVoluntaryPanic(crewId);
+      if (summary) setDiceLog(summary);
+      return;
+    }
     const roll = Math.floor(Math.random() * 20) + 1;
     const panics = roll <= stress;
-    const panicEffects = [
-      'Laser Focus (+1 to next roll)',
-      'Major Adrenaline Rush',
-      'Distrustful (will not accept aid)',
-      'Rattled (-1 to next roll)',
-      'Flight (must retreat immediately)',
-      'Freeze (incapacitated for 1 round)',
-      'Scream (increases nearby crew stress +1)',
-      'Berserk (attacks nearest target)',
-      'Catatonic (faints / unresponsive)',
-      'Heart Attack / Total Shock',
-    ];
-    const effect = panics
-      ? panicEffects[Math.min(roll - 1, panicEffects.length - 1)]
-      : 'Maintains Composure';
-
-    const resultMsg = `PANIC CHECK // ${crewName} rolled 1d20: [ ${roll} ] vs Stress (${stress}) &rarr; ${
-      panics ? `PANIC! Effect: ${effect}` : 'COMPOSED'
+    const resultMsg = `PANIC CHECK // ${crewName} rolled 1d20: [ ${roll} ] vs Stress (${stress}) → ${
+      panics ? 'PANIC!' : 'COMPOSED'
     }`;
     setDiceLog(resultMsg);
-    onAction(`[PANIC CHECK]: ${crewName} rolled 1d20: ${roll} vs Stress (${stress}). Outcome: ${effect}`);
+    onAction(`[PANIC CHECK]: ${crewName} rolled 1d20: ${roll} vs Stress (${stress}).`);
   };
 
-  const roll2d6 = () => {
-    const d1 = Math.floor(Math.random() * 6) + 1;
-    const d2 = Math.floor(Math.random() * 6) + 1;
-    const total = d1 + d2;
-    const resultMsg = `DICE // Rolled 2d6: [ ${d1} + ${d2} = ${total} ]`;
+  const rollD10 = () => {
+    const roll = Math.floor(Math.random() * 10) + 1;
+    const resultMsg = `DICE // Rolled 1d10: [ ${roll} ]`;
     setDiceLog(resultMsg);
-    onAction(`[SURVIVOR ROLLED 2D6]: ${d1} + ${d2} = ${total}`);
+    onAction(`[SURVIVOR ROLLED 1D10]: ${roll}`);
   };
 
   const activeAct = game.adventure?.acts.find(
@@ -258,8 +263,8 @@ export function CommandConsole({
 
             <div style={styles.crewList}>
               {game.crew.map((member) => {
-                const isHighStress = member.stress >= 7;
-                const isCriticalStress = member.stress >= 9;
+                const isHighStress = member.stress >= 10;
+                const isCriticalStress = member.stress >= 15;
 
                 return (
                   <div
@@ -289,32 +294,32 @@ export function CommandConsole({
                             : 'mosh-tag-muted'
                         }`}
                       >
-                        {member.isBreakdown ? 'BREAKDOWN' : `STRESS: ${member.stress}/10`}
+                        {member.isBreakdown ? `BREAKDOWN (${member.stress}/${MAX_STRESS})` : `STRESS: ${member.stress}/${MAX_STRESS}`}
                       </span>
                     </div>
 
-                    {/* Stress Pip Meter */}
+                    {/* Stress Pip Meter (0-20 Mothership 1e scale) */}
                     <div style={styles.stressMeter}>
                       <div
                         style={{
                           ...styles.stressMeterFill,
-                          width: `${Math.min(member.stress * 10, 100)}%`,
+                          width: `${Math.min((member.stress / MAX_STRESS) * 100, 100)}%`,
                           backgroundColor:
-                            member.stress >= 8
+                            member.stress >= 15
                               ? 'var(--mosh-red)'
-                              : member.stress >= 5
+                              : member.stress >= 10
                               ? 'var(--mosh-amber)'
                               : 'var(--mosh-green)',
                         }}
                       />
                     </div>
 
-                    {/* Compact Stats */}
+                    {/* Compact Stats (Mothership 1e percentile scale; auto-normalizes legacy 0-3 saves) */}
                     <div style={styles.statsRow}>
-                      <span>STR {member.stats.STRENGTH}</span>
-                      <span>DEX {member.stats.DEXTERITY}</span>
-                      <span>INT {member.stats.INTELLIGENCE}</span>
-                      <span>PSY {member.stats.PSYCH}</span>
+                      <span>STR {normalizeStatToD100(member.stats.STRENGTH)}</span>
+                      <span>DEX {normalizeStatToD100(member.stats.DEXTERITY)}</span>
+                      <span>INT {normalizeStatToD100(member.stats.INTELLIGENCE)}</span>
+                      <span>PSY {normalizeStatToD100(member.stats.PSYCH)}</span>
                     </div>
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: 'var(--text-muted)' }}>
@@ -326,6 +331,26 @@ export function CommandConsole({
                         </span>
                       )}
                     </div>
+
+                    {member.conditions && member.conditions.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '2px' }}>
+                        {member.conditions.map((cond) => (
+                          <span
+                            key={cond}
+                            className="mosh-tag mosh-tag-red"
+                            style={{ fontSize: '9px', cursor: onClearCrewCondition ? 'pointer' : 'default' }}
+                            title={
+                              onClearCrewCondition
+                                ? `Active condition: ${cond}. Click to clear.`
+                                : `Active condition: ${cond}`
+                            }
+                            onClick={() => onClearCrewCondition?.(member.id, cond)}
+                          >
+                            {cond.toUpperCase()} {onClearCrewCondition ? '×' : ''}
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     {/* Crew Quick Controls */}
                     <div style={styles.crewControlsRow}>
@@ -346,9 +371,11 @@ export function CommandConsole({
                         - RELIEF
                       </button>
                       <button
-                        onClick={() => rollPanic(member.name, member.stress)}
+                        onClick={() => rollPanic(member.id, member.name, member.stress)}
+                        disabled={isProcessing}
                         className="mosh-btn mosh-btn-danger"
                         style={{ padding: '2px 6px', fontSize: '10px', marginLeft: 'auto' }}
+                        title="Voluntary 1d20 Panic Check"
                       >
                         PANIC 1d20
                       </button>
@@ -428,11 +455,12 @@ export function CommandConsole({
                 ROLL d100
               </button>
               <button
-                onClick={() => roll2d6()}
+                onClick={() => rollD10()}
                 className="mosh-btn"
                 style={{ flex: 1, padding: '6px', fontSize: '11px' }}
+                title="Roll 1d10 for Mothership 1e damage or tables"
               >
-                ROLL 2d6
+                ROLL 1d10
               </button>
             </div>
 
@@ -447,21 +475,39 @@ export function CommandConsole({
         {/* Center Column: The Warden Terminal (Narrative Log) */}
         <section style={styles.terminalCenter}>
           <div style={styles.terminalHeader}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <span className="mosh-tag mosh-tag-yellow">TRANSMISSION LOG</span>
               <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
                 ENCRYPTED WARDEN FREQUENCY // 842.1 MHz
               </span>
             </div>
 
-            {isProcessing && (
-              <div style={styles.decodingBadge}>
-                <span className="mosh-led-green mosh-led-blink" />
-                <span style={{ fontSize: '11px', color: 'var(--mosh-yellow)' }}>
-                  RECEIVING TRANSMISSION...
-                </span>
-              </div>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {onToggleSuggestedOptions && (
+                <button
+                  type="button"
+                  onClick={onToggleSuggestedOptions}
+                  className={`mosh-btn ${showSuggestedOptions ? 'mosh-btn-cyan' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: '10px' }}
+                  title={
+                    showSuggestedOptions
+                      ? 'Warden "YOUR OPTIONS" prompts are ON (spoiler-filtered). Click to disable for pure player-driven play.'
+                      : 'Warden "YOUR OPTIONS" prompts are OFF (player-driven mode). Click to enable suggested options.'
+                  }
+                >
+                  OPTIONS: {showSuggestedOptions ? 'ON' : 'OFF'}
+                </button>
+              )}
+
+              {isProcessing && (
+                <div style={styles.decodingBadge}>
+                  <span className="mosh-led-green mosh-led-blink" />
+                  <span style={{ fontSize: '11px', color: 'var(--mosh-yellow)' }}>
+                    RECEIVING TRANSMISSION...
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Message Stream */}
@@ -476,27 +522,15 @@ export function CommandConsole({
                   <div key={index} style={styles.wardenBubble}>
                     <div style={styles.messageMeta}>
                       <span className="mosh-tag mosh-tag-yellow">[ WARDEN // TRANSMISSION ]</span>
-                      {hasSources && ragInfo && (
+                      {hasSources && ragInfo && rag.gmMode && (
                         <button
                           type="button"
-                          onClick={() => {
-                            if (!rag.gmMode) {
-                              onOpenCodex();
-                              return;
-                            }
-                            setExpandedSourcesIdx(isExpanded ? null : index);
-                          }}
+                          onClick={() => setExpandedSourcesIdx(isExpanded ? null : index)}
                           className="mosh-btn"
                           style={{ padding: '2px 7px', fontSize: '9px', marginLeft: 'auto' }}
-                          title={
-                            rag.gmMode
-                              ? 'Inspect retrieved RAG chunks grounding this Warden reply'
-                              : 'Spoiler Shield active — unlock GM Mode in Codex to inspect RAG chunks'
-                          }
+                          title="Inspect retrieved RAG chunks grounding this Warden reply (GM Mode)"
                         >
-                          {rag.gmMode
-                            ? `RAG: ${ragInfo.allResults.length} CHUNKS · ${ragInfo.mode.toUpperCase()} · ${ragInfo.tookMs}ms ${isExpanded ? '[-]' : '[+]'}`
-                            : `RAG GROUNDED (${ragInfo.allResults.length} · SHIELDED)`}
+                          RAG: {ragInfo.allResults.length} CHUNKS · {ragInfo.mode.toUpperCase()} · {ragInfo.tookMs}ms {isExpanded ? '[-]' : '[+]'}
                         </button>
                       )}
                     </div>
@@ -508,19 +542,24 @@ export function CommandConsole({
                         <div style={{ fontSize: '10px', color: 'var(--mosh-cyan)', fontWeight: 700, marginBottom: '6px' }}>
                           RETRIEVED GM CONTEXT (~{ragInfo.totalTokens} TOKENS · {ragInfo.mode.toUpperCase()})
                         </div>
-                        {ragInfo.allResults.map((src) => (
-                          <div key={src.chunk.id} style={styles.ragSourceItem}>
-                            <div style={{ fontSize: '10px', color: 'var(--mosh-yellow)', fontWeight: 700 }}>
-                              [{src.doc.category.toUpperCase()}] {src.doc.title}
-                              {src.chunk.page !== undefined ? ` · p.${src.chunk.page}` : ''}
-                              {src.chunk.heading ? ` · ${src.chunk.heading}` : ''}
+                        {ragInfo.allResults.map((src) => {
+                          const isPinned = ragInfo.pinnedModuleResults?.some(
+                            (p) => p.chunk.id === src.chunk.id,
+                          );
+                          return (
+                            <div key={src.chunk.id} style={styles.ragSourceItem}>
+                              <div style={{ fontSize: '10px', color: 'var(--mosh-yellow)', fontWeight: 700 }}>
+                                [{isPinned ? 'PINNED · ' : ''}{src.doc.category.toUpperCase()}] {src.doc.title}
+                                {src.chunk.page !== undefined ? ` · p.${src.chunk.page}` : ''}
+                                {src.chunk.heading ? ` · ${src.chunk.heading}` : ''}
+                              </div>
+                              <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                {src.chunk.text.slice(0, 220)}
+                                {src.chunk.text.length > 220 ? '...' : ''}
+                              </div>
                             </div>
-                            <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '2px' }}>
-                              {src.chunk.text.slice(0, 220)}
-                              {src.chunk.text.length > 220 ? '...' : ''}
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>

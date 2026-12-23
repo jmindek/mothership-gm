@@ -54,10 +54,13 @@ function loadPersistedRagConfig(): RagConfig {
       baseUrl: persistedBase,
       embeddingModel: typeof parsed.embeddingModel === 'string' ? parsed.embeddingModel : DEFAULT_RAG_CONFIG.embeddingModel,
       rerankModel: typeof parsed.rerankModel === 'string' ? parsed.rerankModel : DEFAULT_RAG_CONFIG.rerankModel,
-      moduleTopK: typeof parsed.moduleTopK === 'number' && parsed.moduleTopK >= 0 ? parsed.moduleTopK : DEFAULT_RAG_CONFIG.moduleTopK,
+      moduleTopK:
+        typeof parsed.moduleTopK === 'number' && parsed.moduleTopK > 5
+          ? parsed.moduleTopK
+          : DEFAULT_RAG_CONFIG.moduleTopK,
       codexTopK: typeof parsed.codexTopK === 'number' && parsed.codexTopK >= 0 ? parsed.codexTopK : DEFAULT_RAG_CONFIG.codexTopK,
       maxContextTokens:
-        typeof parsed.maxContextTokens === 'number' && parsed.maxContextTokens >= 400
+        typeof parsed.maxContextTokens === 'number' && parsed.maxContextTokens > 3200
           ? parsed.maxContextTokens
           : DEFAULT_RAG_CONFIG.maxContextTokens,
       // Never persist API keys to localStorage

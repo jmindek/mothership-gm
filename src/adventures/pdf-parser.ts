@@ -46,10 +46,34 @@ export async function parsePdfAdventure(
     onProgress?.({ current: i, total: totalPages });
     const page = await pdf.getPage(i);
     const textContent = await page.getTextContent();
-    const pageText = textContent.items
+    let pageText = '';
+    let prevY: number | null = null;
+    for (const rawItem of textContent.items) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .map((item: any) => item.str)
-      .join(' ');
+      const item = rawItem as any;
+      const str = typeof item.str === 'string' ? item.str : '';
+      if (!str && !item.hasEOL) continue;
+
+      const y = Array.isArray(item.transform) && typeof item.transform[5] === 'number'
+        ? item.transform[5]
+        : null;
+
+      if (prevY !== null && y !== null && Math.abs(y - prevY) > 4) {
+        // Large vertical jump indicates a new paragraph/section; smaller jump is a normal line break
+        const sep = Math.abs(y - prevY) > 18 ? '\n\n' : '\n';
+        pageText += sep;
+      } else if (pageText.length > 0 && !pageText.endsWith('\n') && !pageText.endsWith(' ') && str && !str.startsWith(' ')) {
+        pageText += ' ';
+      }
+
+      pageText += str;
+      if (item.hasEOL) {
+        pageText += '\n';
+      }
+      if (y !== null) {
+        prevY = y;
+      }
+    }
     fullText += `\n--- [PAGE ${i}] ---\n` + pageText;
   }
 

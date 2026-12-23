@@ -34,6 +34,9 @@ export interface WardenTurnRetrievalInput {
 }
 
 export interface WardenTurnRetrievalResult {
+  /** Pinned module overview, active scenario setup, and recurring global hazards (always active) */
+  pinnedModuleResults: RagSearchResult[];
+  /** Action-focused module chunks + adjacent continuation chunks for the current turn */
   moduleResults: RagSearchResult[];
   codexResults: RagSearchResult[];
   allResults: RagSearchResult[];
@@ -42,6 +45,12 @@ export interface WardenTurnRetrievalResult {
   totalTokens: number;
   warning?: string;
 }
+
+const GLOBAL_MECHANICS_PROBE =
+  'overview warden threat hazard trigger signal radio comms transmission infection contagion countdown timer clock panic';
+
+const NON_SUBSTANTIVE_INTRO_RE =
+  /^\s*(table of contents|contents|credits|copyright|isbn|printed in|all rights reserved|acknowledg)/i;
 
 export class RagRetriever {
   constructor(
@@ -209,8 +218,11 @@ export class RagRetriever {
 
   /**
    * Build budgeted, spoiler-aware retrieval context for an AI Warden turn:
-   * pulls relevant excerpts from BOTH the active module (scenario-boosted)
-   * and the persistent Codex Library (rules, world lore, bestiary).
+   * 1. Pins the active module's scenario overview & recurring global hazards (e.g. radio/signal/infection rules)
+   *    so persistent mechanics are never forgotten between turns.
+   * 2. Runs a focused Action-Only hybrid search (unpolluted by previous-room narration) + adjacent chunk
+   *    expansion (`index ± 1`) so multi-paragraph room encounters are never split in half.
+   * 3. Pulls supplementary Codex Library chunks (rules, world lore, bestiary).
    */
   async retrieveForWardenTurn(input: WardenTurnRetrievalInput): Promise<WardenTurnRetrievalResult> {
     const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -223,13 +235,15 @@ export class RagRetriever {
       (s) => s.id === input.gameState.adventureProgress.currentSceneId,
     );
 
-    const queryParts = [
-      input.action.trim(),
+    const cleanAction = input.action.trim();
+    const contextQuery = [
+      cleanAction,
       activeAct?.title || '',
       activeScene?.location || '',
-      input.recentNarration ? input.recentNarration.slice(-320) : '',
-    ].filter(Boolean);
-    const combinedQuery = queryParts.join(' ');
+      input.recentNarration ? input.recentNarration.slice(-200) : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
 
     const selectedScenarioId =
       input.gameState.adventure?.selectedScenarioId &&
@@ -237,30 +251,130 @@ export class RagRetriever {
         ? input.gameState.adventure.selectedScenarioId
         : undefined;
 
-    // Pass 1: Active module chunks (GM-authorized, scenario-scoped boost)
-    let moduleResults: RagSearchResult[] = [];
+    // Resolve active module docId (fallback to matching indexed module by title for older saves)
+    let resolvedModuleDocId = input.activeModuleDocId;
+    const allDocs = await this.store.listDocuments();
+    let activeModuleDoc = resolvedModuleDocId
+      ? allDocs.find((d) => d.id === resolvedModuleDocId)
+      : undefined;
+
+    if (!activeModuleDoc && input.gameState.adventure?.title) {
+      const targetTitle = input.gameState.adventure.title.trim().toLowerCase();
+      activeModuleDoc = allDocs.find(
+        (d) =>
+          d.category === 'module' &&
+          (d.title.trim().toLowerCase() === targetTitle ||
+            d.title.trim().toLowerCase().includes(targetTitle) ||
+            targetTitle.includes(d.title.trim().toLowerCase())),
+      );
+      resolvedModuleDocId = activeModuleDoc?.id;
+    }
+
+    // Pass 1: Active module chunks (Action-focused primary + adjacent chunk expansion + pinned global mechanics)
+    let pinnedCandidates: RagSearchResult[] = [];
+    let moduleCandidates: RagSearchResult[] = [];
     let mode: RetrievalMode = 'lexical';
     let warning: string | undefined;
 
-    if (input.activeModuleDocId && config.moduleTopK > 0) {
+    if (resolvedModuleDocId && activeModuleDoc && config.moduleTopK > 0) {
+      const allModuleChunks = (await this.store.getChunksByDocIds([resolvedModuleDocId])).sort(
+        (a, b) => a.index - b.index,
+      );
+      const chunkByIndex = new Map<number, RagEmbeddedChunk>(
+        allModuleChunks.map((c) => [c.index, c]),
+      );
+
+      // 1A. Pinned scenario overview & recurring global hazards (for real multi-chunk modules)
+      if (allModuleChunks.length >= 4) {
+        pinnedCandidates = selectPinnedModuleChunks(
+          allModuleChunks,
+          activeModuleDoc,
+          selectedScenarioId,
+          activeAct?.title,
+        );
+      }
+
+      // 1B. Primary action-focused search (zero previous-room narration pollution!)
+      const primaryQuery = cleanAction.length >= 4 ? cleanAction : contextQuery;
       const modRes = await this.search({
-        query: combinedQuery,
+        query: primaryQuery,
         topK: config.moduleTopK,
         gmMode: true,
-        docIds: [input.activeModuleDocId],
-        boostDocId: input.activeModuleDocId,
+        docIds: [resolvedModuleDocId],
+        boostDocId: resolvedModuleDocId,
         boostScenarioId: selectedScenarioId,
       });
-      moduleResults = modRes.results;
       mode = modRes.mode;
       warning = modRes.warning;
+
+      // Expand immediate neighbor chunks (index + 1, and index - 1 on same page) for top 2 hits
+      // so room headings and their encounter details are never severed across a chunk split.
+      const expanded: RagSearchResult[] = [];
+      const expandedIds = new Set<string>();
+      const pushUnique = (item: RagSearchResult) => {
+        if (expandedIds.has(item.chunk.id)) return;
+        expandedIds.add(item.chunk.id);
+        expanded.push(item);
+      };
+
+      modRes.results.forEach((hit, rank) => {
+        pushUnique(hit);
+        if (rank < 2) {
+          const next = chunkByIndex.get(hit.chunk.index + 1);
+          if (
+            next &&
+            (hit.chunk.page === undefined ||
+              next.page === undefined ||
+              next.page === hit.chunk.page ||
+              next.page === hit.chunk.page + 1)
+          ) {
+            pushUnique({
+              chunk: stripEmbedding(next),
+              doc: activeModuleDoc!,
+              score: hit.score * 0.92,
+              bm25Score: 0,
+            });
+          }
+          const prev = chunkByIndex.get(hit.chunk.index - 1);
+          if (prev && hit.chunk.page !== undefined && prev.page === hit.chunk.page) {
+            pushUnique({
+              chunk: stripEmbedding(prev),
+              doc: activeModuleDoc!,
+              score: hit.score * 0.88,
+              bm25Score: 0,
+            });
+          }
+        }
+      });
+
+      // 1C. Lightweight local BM25 context assist (handles vague actions like "I open it" or "continue")
+      if (contextQuery && contextQuery !== primaryQuery) {
+        const ctxScores = scoreChunksBm25(contextQuery, allModuleChunks);
+        const ctxTop = Array.from(ctxScores.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 2);
+        for (const [cid, bScore] of ctxTop) {
+          if (expandedIds.has(cid)) continue;
+          const rawChunk = allModuleChunks.find((c) => c.id === cid);
+          if (!rawChunk) continue;
+          pushUnique({
+            chunk: stripEmbedding(rawChunk),
+            doc: activeModuleDoc,
+            score: bScore * 0.01,
+            bm25Score: bScore,
+          });
+        }
+      }
+
+      moduleCandidates = expanded;
     }
 
     // Pass 2: Codex Library chunks (rules, world lore, warden/bestiary guides)
     let codexResults: RagSearchResult[] = [];
     if (config.codexTopK > 0) {
+      const codexQuery = cleanAction.length >= 20 ? cleanAction : contextQuery;
       const codexRes = await this.search({
-        query: combinedQuery,
+        query: codexQuery,
         topK: config.codexTopK,
         gmMode: true,
         categories: ['rules', 'world', 'warden'],
@@ -272,25 +386,60 @@ export class RagRetriever {
       warning = warning || codexRes.warning;
     }
 
-    // Deduplicate and enforce strict token budget
+    // Deduplicate and enforce strict token budget with reserved slices so neither
+    // the player's exact location/action hits nor the global scenario mechanics get evicted.
     const seen = new Set<string>();
+    const budgetedPinned: RagSearchResult[] = [];
     const budgetedModule: RagSearchResult[] = [];
     const budgetedCodex: RagSearchResult[] = [];
     let totalTokens = 0;
-    const budget = Math.max(400, config.maxContextTokens || 3200);
+    const budget = Math.max(400, config.maxContextTokens || 5200);
+    const pinnedTokenCap = Math.min(1300, Math.floor(budget * 0.3));
+    const modulePrimaryCap = Math.max(budget - pinnedTokenCap - 700, Math.floor(budget * 0.55));
 
-    // Reserve primary budget for active module first, then fill with world/rules/bestiary
-    for (const item of moduleResults) {
+    // 1. Primary action-focused module hits + adjacent room continuations
+    for (const item of moduleCandidates) {
       if (seen.has(item.chunk.id)) continue;
-      if (totalTokens + item.chunk.tokenEstimate > budget && budgetedModule.length > 0) break;
+      if (totalTokens + item.chunk.tokenEstimate > modulePrimaryCap && budgetedModule.length >= 2) {
+        break;
+      }
       seen.add(item.chunk.id);
       budgetedModule.push(item);
       totalTokens += item.chunk.tokenEstimate;
     }
 
+    // 2. Pinned scenario overview & global recurring hazards (deduplicated against Pass 1)
+    let pinnedTokens = 0;
+    for (const item of pinnedCandidates) {
+      if (seen.has(item.chunk.id)) continue;
+      if (
+        (pinnedTokens + item.chunk.tokenEstimate > pinnedTokenCap && budgetedPinned.length > 0) ||
+        totalTokens + item.chunk.tokenEstimate > budget
+      ) {
+        break;
+      }
+      seen.add(item.chunk.id);
+      budgetedPinned.push(item);
+      pinnedTokens += item.chunk.tokenEstimate;
+      totalTokens += item.chunk.tokenEstimate;
+    }
+
+    // 3. Remaining module hits if budget allows
+    for (const item of moduleCandidates) {
+      if (seen.has(item.chunk.id)) continue;
+      if (totalTokens + item.chunk.tokenEstimate > budget - 400 && budgetedModule.length > 0) break;
+      seen.add(item.chunk.id);
+      budgetedModule.push(item);
+      totalTokens += item.chunk.tokenEstimate;
+    }
+
+    // 4. Codex Library (rules, world, bestiary)
     for (const item of codexResults) {
       if (seen.has(item.chunk.id)) continue;
-      if (totalTokens + item.chunk.tokenEstimate > budget && budgetedModule.length + budgetedCodex.length > 0) {
+      if (
+        totalTokens + item.chunk.tokenEstimate > budget &&
+        budgetedPinned.length + budgetedModule.length + budgetedCodex.length > 0
+      ) {
         break;
       }
       seen.add(item.chunk.id);
@@ -299,15 +448,103 @@ export class RagRetriever {
     }
 
     return {
+      pinnedModuleResults: budgetedPinned,
       moduleResults: budgetedModule,
       codexResults: budgetedCodex,
-      allResults: [...budgetedModule, ...budgetedCodex],
+      allResults: [...budgetedPinned, ...budgetedModule, ...budgetedCodex],
       mode,
       tookMs: elapsedMs(startMs),
       totalTokens,
       warning,
     };
   }
+}
+
+function isSubstantiveIntroChunk(chunk: RagEmbeddedChunk): boolean {
+  const text = chunk.text.trim();
+  if (text.length < 120) return false;
+  if (NON_SUBSTANTIVE_INTRO_RE.test(text)) return false;
+  return true;
+}
+
+/**
+ * Select up to 4 pinned chunks from the active module:
+ * - Up to 2 opening substantive chunks for the active scenario (or module start)
+ * - Up to 2 high-signal global mechanics / recurring hazard chunks (e.g. radio/signal triggers, infection, clocks)
+ */
+function selectPinnedModuleChunks(
+  sortedChunks: RagEmbeddedChunk[],
+  doc: RagDocumentMeta,
+  selectedScenarioId?: string,
+  activeActTitle?: string,
+): RagSearchResult[] {
+  const selected: RagSearchResult[] = [];
+  const pickedIds = new Set<string>();
+
+  const addChunk = (chunk: RagEmbeddedChunk, score: number) => {
+    if (pickedIds.has(chunk.id)) return;
+    pickedIds.add(chunk.id);
+    selected.push({
+      chunk: stripEmbedding(chunk),
+      doc,
+      score,
+      bm25Score: score,
+    });
+  };
+
+  // 1. Active scenario start (or module start)
+  let startIdx = 0;
+  if (selectedScenarioId) {
+    const scenNum = selectedScenarioId.replace(/^scenario-/i, '');
+    const explicitTitleIdx = sortedChunks.findIndex((c) => {
+      if (c.scenarioId === selectedScenarioId && isSubstantiveIntroChunk(c)) return true;
+      if (activeActTitle && c.text.toLowerCase().includes(activeActTitle.toLowerCase())) return true;
+      return new RegExp(`\\bScenario\\s+${scenNum}\\s*[:–-]`, 'i').test(c.text);
+    });
+    if (explicitTitleIdx >= 0) {
+      startIdx = explicitTitleIdx;
+    }
+  }
+
+  let introCount = 0;
+  for (let i = startIdx; i < sortedChunks.length && introCount < 2; i++) {
+    if (isSubstantiveIntroChunk(sortedChunks[i])) {
+      addChunk(sortedChunks[i], 1.0 - introCount * 0.05);
+      introCount++;
+    }
+  }
+
+  // 2. Global mechanics / recurring hazard chunks (zero-latency local BM25)
+  const hazardPool = sortedChunks.filter((c) => {
+    if (!isSubstantiveIntroChunk(c)) return false;
+    if (!selectedScenarioId) return true;
+    // Prefer active scenario or front-matter pages (<= 14) so we don't pin Scenario 4 climax rules during Scenario 1
+    return (
+      !c.scenarioId ||
+      c.scenarioId === selectedScenarioId ||
+      (c.page !== undefined && c.page <= 14)
+    );
+  });
+
+  const hazardScores = scoreChunksBm25(
+    activeActTitle ? `${GLOBAL_MECHANICS_PROBE} ${activeActTitle}` : GLOBAL_MECHANICS_PROBE,
+    hazardPool,
+  );
+  const topHazardIds = Array.from(hazardScores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4);
+
+  let hazardCount = 0;
+  for (const [cid, score] of topHazardIds) {
+    if (hazardCount >= 2) break;
+    if (pickedIds.has(cid)) continue;
+    const chunk = hazardPool.find((c) => c.id === cid);
+    if (!chunk) continue;
+    addChunk(chunk, score);
+    hazardCount++;
+  }
+
+  return selected;
 }
 
 function computeBoostMultiplier(
@@ -326,9 +563,9 @@ function computeBoostMultiplier(
     chunk.scenarioId
   ) {
     if (chunk.scenarioId === query.boostScenarioId) {
-      mult *= 1.35;
+      mult *= 1.2;
     } else {
-      mult *= 0.55;
+      mult *= 0.88;
     }
   }
   return mult;

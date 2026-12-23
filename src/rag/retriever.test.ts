@@ -160,4 +160,137 @@ describe('RagRetriever (Hybrid RRF + Spoiler Shield)', () => {
     expect(res.warning).toContain('BM25 lexical');
     expect(res.results[0].chunk.scenarioId).toBe('scenario-1');
   });
+
+  it('retrieves garage encounter + adjacent split chunk without previous-room narration pollution AND pins global radio/Shriek hazard', async () => {
+    const store = new MemoryVectorStore();
+    const abhDoc = makeDoc({
+      id: 'abh',
+      title: 'Another Bug Hunt',
+      category: 'module',
+      scenarios: [
+        { id: 'scenario-1', number: '1', title: 'Scenario 1: Distress Signals', description: 'Greta Base' },
+        { id: 'scenario-2', number: '2', title: 'Scenario 2: Heron Station', description: 'Reactor' },
+      ],
+    });
+
+    const chunks: RagEmbeddedChunk[] = [
+      {
+        id: 'abh:c0',
+        docId: 'abh',
+        index: 0,
+        page: 2,
+        scenarioId: 'scenario-1',
+        text: 'Scenario 1: Distress Signals — Greta Base Overview. The colony on Samsa VI went dark during a monsoon storm. Marines were dispatched to investigate.',
+        tokenEstimate: 35,
+      },
+      {
+        id: 'abh:c1',
+        docId: 'abh',
+        index: 1,
+        page: 3,
+        scenarioId: 'scenario-1',
+        text: 'GLOBAL HAZARD — THE SHRIEK: Whenever the crew uses a radio or comms transmission on Samsa VI, the alien signal triggers the Shriek, forcing a Sanity Save and spreading infection.',
+        tokenEstimate: 40,
+      },
+      {
+        id: 'abh:c2',
+        docId: 'abh',
+        index: 2,
+        page: 5,
+        scenarioId: 'scenario-1',
+        text: 'AIRLOCK & PERIMETER: Flickering amber floodlights illuminate the storm-lashed airlock bulkhead, muddy bootprints, and rusted security terminal.',
+        tokenEstimate: 35,
+      },
+      {
+        id: 'abh:c3',
+        docId: 'abh',
+        index: 3,
+        page: 8,
+        // Intentionally mis-tagged as scenario-2 to verify gentle boost does not bury direct room hit
+        scenarioId: 'scenario-2',
+        text: '4. GARAGE: Heavy hydraulic blast doors stand ajar. Inside sits an abandoned utility crawler and tool benches slick with oil.',
+        tokenEstimate: 30,
+      },
+      {
+        id: 'abh:c4',
+        docId: 'abh',
+        index: 4,
+        page: 8,
+        scenarioId: 'scenario-2',
+        text: 'At the rear of the bay, an infected colonist with trembling hands is frantically digging a deep pit beneath the workbench, muttering about the hive.',
+        tokenEstimate: 35,
+      },
+    ];
+    await store.putDocument(abhDoc, chunks);
+
+    const retriever = new RagRetriever(
+      store,
+      () => makeConfig({ baseUrl: '', embeddingModel: '', moduleTopK: 5, codexTopK: 0, maxContextTokens: 2400 }),
+    );
+
+    const fakeGameState = {
+      id: 'g1',
+      timestamp: Date.now(),
+      crew: [],
+      ship: { name: 'USC Nostromo', hullIntegrity: 10, maxHullIntegrity: 10, systems: {} as never },
+      adventure: {
+        id: 'adv-abh',
+        title: 'Another Bug Hunt',
+        description: '',
+        tone: 'horror' as const,
+        setting: 'planet_surface' as const,
+        recommendedCrewSize: 4,
+        selectedScenarioId: 'scenario-1',
+        acts: [
+          {
+            id: 'act-1',
+            title: 'Scenario 1: Distress Signals',
+            description: 'Greta Base',
+            scenes: [
+              {
+                id: 'scene-1',
+                title: 'Airlock',
+                location: 'Airlock & Perimeter',
+                description: '',
+                encounters: [],
+                npcs: [],
+                clues: [],
+              },
+            ],
+          },
+        ],
+      },
+      adventureProgress: {
+        currentActId: 'act-1',
+        currentSceneId: 'scene-1',
+        completedScenes: [],
+        discoveredClues: [],
+      },
+      narrativeState: '',
+      playerActions: [],
+    };
+
+    // Turn A: Player enters the garage while recentNarration is heavy airlock/storm prose
+    const garageTurn = await retriever.retrieveForWardenTurn({
+      action: 'I head into the garage',
+      gameState: fakeGameState,
+      activeModuleDocId: 'abh',
+      recentNarration:
+        'The storm-lashed airlock bulkhead groans under the monsoon rain. Flickering amber floodlights shine across muddy bootprints and the rusted security terminal outside the airlock perimeter.',
+    });
+
+    // Garage chunk MUST be top action hit, adjacent chunk c4 (infected colonist digging a pit) MUST be expanded,
+    // AND global Shriek hazard MUST be pinned!
+    expect(garageTurn.moduleResults[0].chunk.id).toBe('abh:c3');
+    expect(garageTurn.allResults.some((r) => r.chunk.id === 'abh:c4')).toBe(true);
+    expect(garageTurn.pinnedModuleResults.some((r) => r.chunk.id === 'abh:c1')).toBe(true);
+
+    // Turn B: Player keys comms without saying the word "Shriek"
+    const radioTurn = await retriever.retrieveForWardenTurn({
+      action: 'I use my radio to hail the dropship a second time',
+      gameState: fakeGameState,
+      activeModuleDocId: 'abh',
+    });
+    expect(radioTurn.allResults.some((r) => r.chunk.text.includes('THE SHRIEK'))).toBe(true);
+  });
 });
