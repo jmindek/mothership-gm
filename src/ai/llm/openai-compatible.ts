@@ -18,11 +18,13 @@ export interface LLMMessage {
 export interface LLMResponse {
   content: string;
   finishReason: string;
+  /** True when a reasoning/thinking model returned reasoning_content with empty final content */
+  exhaustedInReasoning?: boolean;
 }
 
 const DEFAULT_CONFIG: Partial<LLMConfig> = {
   temperature: 0.7,
-  maxTokens: 2048,
+  maxTokens: 6144,
 };
 
 function isHostedOrigin(): boolean {
@@ -77,15 +79,23 @@ export const DEFAULT_LITELLM_CONFIG: LLMConfig = isHostedOrigin()
       model: '',
       apiKey: '',
       temperature: 0.7,
-      maxTokens: 2048,
+      maxTokens: 6144,
     }
   : {
       baseUrl: '/api/llm',
       model: 'qwen-35b-hifi',
       apiKey: '',
       temperature: 0.7,
-      maxTokens: 2048,
+      maxTokens: 6144,
     };
+
+function stripThinkBlocks(text: string): string {
+  // Remove complete <think>...</think> blocks and any unclosed trailing <think>... block
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
+}
 
 /**
  * Generate a response from an OpenAI-compatible API or the /api/llm server proxy.
@@ -134,9 +144,19 @@ export async function generate(
     throw new Error('LLM response: no choices returned');
   }
 
+  const rawContent = typeof choice.message?.content === 'string' ? choice.message.content : '';
+  const cleanedContent = stripThinkBlocks(rawContent);
+  const hasReasoning = Boolean(
+    (typeof choice.message?.reasoning_content === 'string' && choice.message.reasoning_content.trim()) ||
+      (typeof choice.message?.reasoning === 'string' && choice.message.reasoning.trim()) ||
+      /<think>/i.test(rawContent),
+  );
+  const finishReason = choice.finish_reason ?? 'stop';
+
   return {
-    content: choice.message?.content ?? '',
-    finishReason: choice.finish_reason ?? 'stop',
+    content: cleanedContent,
+    finishReason,
+    exhaustedInReasoning: !cleanedContent && (hasReasoning || finishReason === 'length'),
   };
 }
 

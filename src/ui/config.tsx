@@ -8,13 +8,23 @@ import type { RagConfig } from '../rag/types';
 
 interface ConfigPanelProps {
   config: LLMConfig;
+  showSuggestedOptions?: boolean;
+  onChangeSuggestedOptions?: (enabled: boolean) => void;
   onSave: (config: LLMConfig) => void;
   onTest: (config: LLMConfig) => Promise<boolean>;
   isAvailable: boolean;
   onClose?: () => void;
 }
 
-export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: ConfigPanelProps) {
+export function ConfigPanel({
+  config,
+  showSuggestedOptions = false,
+  onChangeSuggestedOptions,
+  onSave,
+  onTest,
+  isAvailable,
+  onClose,
+}: ConfigPanelProps) {
   const gdrive = useGDrive();
   const rag = useRag();
   const [localConfig, setLocalConfig] = useState<LLMConfig>(config || DEFAULT_LITELLM_CONFIG);
@@ -181,6 +191,28 @@ export function ConfigPanel({ config, onSave, onTest, isAvailable, onClose }: Co
           style={styles.input}
         />
       </div>
+
+      {onChangeSuggestedOptions && (
+        <div style={styles.driveSection}>
+          <div style={styles.driveHeader}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span className="mosh-tag mosh-tag-cyan">PLAYSTYLE</span>
+              <span style={styles.driveTitle}>WARDEN &ldquo;YOUR OPTIONS&rdquo; PROMPTS</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onChangeSuggestedOptions(!showSuggestedOptions)}
+              className={`mosh-btn ${showSuggestedOptions ? 'mosh-btn-cyan' : ''}`}
+              style={{ padding: '4px 10px', fontSize: '10px' }}
+            >
+              {showSuggestedOptions ? 'ON' : 'OFF (PLAYER-DRIVEN)'}
+            </button>
+          </div>
+          <span style={styles.hint}>
+            Off (recommended): Player drives the story freely without AI-suggested option menus. On: Appends 2–3 brief, strictly spoiler-free in-world options after each reply.
+          </span>
+        </div>
+      )}
 
       <div style={styles.actions}>
         <button onClick={handleSave} className="mosh-btn mosh-btn-primary">

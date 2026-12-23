@@ -29,8 +29,8 @@ export function Dashboard({ crew, ship, onRepair }: DashboardProps) {
               <span>PSY {c.stats.PSYCH}</span>
             </div>
             <div style={styles.stressBar}>
-              <div style={{ ...styles.stressFill, width: `${c.stress * 10}%` }} />
-              <span style={styles.stressLabel}>Stress: {c.stress}/10</span>
+              <div style={{ ...styles.stressFill, width: `${Math.min((c.stress / 20) * 100, 100)}%` }} />
+              <span style={styles.stressLabel}>Stress: {c.stress}/20</span>
             </div>
             {c.compulsion && <div style={styles.compulsion}>Compulsion: {c.compulsion}</div>}
           </div>

@@ -7,6 +7,8 @@ import { CodexPanel } from './ui/codex-panel';
 import { useGDrive } from './ui/gdrive-context';
 import { useRag } from './ui/rag-context';
 import { createShip } from './core/ship';
+import { MAX_STRESS } from './core/stress';
+import { resolveStressAndPanicEvents } from './core/stress-panic-engine';
 import {
   createNewGame,
   createSaveState,
@@ -20,13 +22,24 @@ import {
   recordAction,
   updateShip,
 } from './core/session';
-import { initProgress } from './adventures/progress';
+import { initProgress, discoverClue, removeClue } from './adventures/progress';
 import { getFirstScene } from './adventures/loader';
 import { Warden } from './ai/warden';
 import { DEFAULT_LITELLM_CONFIG, isAvailable, type LLMConfig } from './ai/llm/openai-compatible';
 import type { GameState, CrewMember, ShipSystemName, Adventure } from './types';
 
 type AppView = 'home' | 'new-game-pdf' | 'console';
+
+const WARDEN_OPTIONS_PREF_KEY = 'mothership-warden-suggested-options';
+
+function loadSuggestedOptionsPref(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    return localStorage.getItem(WARDEN_OPTIONS_PREF_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
 
 export function App() {
   const gdrive = useGDrive();
@@ -35,12 +48,30 @@ export function App() {
   const [game, setGame] = useState<GameState | null>(null);
   const [warden, setWarden] = useState<Warden | null>(null);
   const [config, setConfig] = useState<LLMConfig>(DEFAULT_LITELLM_CONFIG);
+  const [showSuggestedOptions, setShowSuggestedOptions] = useState<boolean>(() =>
+    loadSuggestedOptionsPref(),
+  );
   const [isProcessing, setIsProcessing] = useState(false);
   const [resumingSaveId, setResumingSaveId] = useState<string | null>(null);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [showCodexModal, setShowCodexModal] = useState(false);
   const [savedGamesList, setSavedGamesList] = useState(listSavedGames());
   const [wardenResponses, setWardenResponses] = useState<ConsoleMessage[]>([]);
+
+  const handleSetSuggestedOptions = useCallback(
+    (enabled: boolean) => {
+      setShowSuggestedOptions(enabled);
+      try {
+        localStorage.setItem(WARDEN_OPTIONS_PREF_KEY, String(enabled));
+      } catch {
+        // Non-fatal
+      }
+      if (warden) {
+        warden.setBehaviorOptions({ showSuggestedOptions: enabled });
+      }
+    },
+    [warden],
+  );
 
   // Refresh saved games whenever returning home or saving
   const refreshSavedGames = useCallback(() => {
@@ -99,7 +130,11 @@ export function App() {
       setGame(loaded);
 
       // Initialize Warden with RAG retriever + restored recent dialogue turns
-      const loadedWarden = new Warden(config, { retriever: rag.retriever });
+      const loadedWarden = new Warden(
+        config,
+        { retriever: rag.retriever },
+        { showSuggestedOptions },
+      );
       loadedWarden.initialize(loaded.adventure || null);
       if (loaded.playerActions && loaded.playerActions.length > 0) {
         loadedWarden.restoreHistory(loaded.playerActions);
@@ -136,7 +171,7 @@ export function App() {
       setWardenResponses(history);
       setView('console');
     },
-    [config, gdrive, rag.retriever, refreshSavedGames],
+    [config, gdrive, rag.retriever, refreshSavedGames, showSuggestedOptions],
   );
 
   // Push a local save up to Google Drive from Home Screen
@@ -201,7 +236,11 @@ export function App() {
       setGame(newGame);
 
       // Initialize Warden AI with Mission RAG retriever (module + Codex library)
-      const newWarden = new Warden(config, { retriever: rag.retriever });
+      const newWarden = new Warden(
+        config,
+        { retriever: rag.retriever },
+        { showSuggestedOptions },
+      );
       newWarden.initialize(adventure);
       setWarden(newWarden);
 
@@ -231,13 +270,14 @@ export function App() {
       // AC 4: Taken to the command console
       setView('console');
     },
-    [config, persistGame, rag.retriever]
+    [config, persistGame, rag.retriever, showSuggestedOptions]
   );
 
   // Process player actions inside command console
   const handleAction = useCallback(
-    async (action: string) => {
-      if (!game || !warden) return;
+    async (action: string, gameOverride?: GameState) => {
+      const activeGame = gameOverride || game;
+      if (!activeGame || !warden) return;
       setIsProcessing(true);
 
       // Optimistically append player action
@@ -247,9 +287,21 @@ export function App() {
       ]);
 
       try {
-        const result = await warden.processAction(action, game, 'Commander', 'player-1');
+        const result = await warden.processAction(action, activeGame, 'Commander', 'player-1');
 
-        const updatedGame = recordAction(game, {
+        let baseGame = result.updatedCrew
+          ? { ...activeGame, crew: result.updatedCrew }
+          : activeGame;
+
+        if (result.discoveredClues && result.discoveredClues.length > 0) {
+          let nextProgress = baseGame.adventureProgress;
+          for (const clue of result.discoveredClues) {
+            nextProgress = discoverClue(nextProgress, clue);
+          }
+          baseGame = { ...baseGame, adventureProgress: nextProgress };
+        }
+
+        const updatedGame = recordAction(baseGame, {
           playerId: 'player-1',
           playerName: 'Commander',
           action,
@@ -355,18 +407,18 @@ export function App() {
     [game, persistGame]
   );
 
-  // Update crew stress
+  // Update crew stress manually (+/- buttons)
   const handleUpdateCrewStress = useCallback(
     (crewId: string, delta: number) => {
       if (!game) return;
       const updatedCrew = game.crew.map((member) => {
         if (member.id !== crewId) return member;
-        const newStress = Math.max(0, Math.min(10, member.stress + delta));
-        const isBreakdown = newStress >= 10 || member.isBreakdown;
+        const newStress = Math.max(0, Math.min(MAX_STRESS, member.stress + delta));
+        const isBreakdown = newStress >= MAX_STRESS || member.isBreakdown;
         return {
           ...member,
           stress: newStress,
-          sanity: Math.max(0, 10 - newStress),
+          sanity: Math.max(0, MAX_STRESS - newStress),
           isBreakdown,
         };
       });
@@ -379,6 +431,78 @@ export function App() {
       persistGame(updatedGame);
     },
     [game, persistGame]
+  );
+
+  // Trigger a voluntary Mothership 1e Panic Check (with full Panic Table & Android/Multiple-Panic cascades)
+  const handleVoluntaryPanic = useCallback(
+    (crewId: string): string | null => {
+      if (!game || isProcessing) return null;
+      const target = game.crew.find((m) => m.id === crewId);
+      if (!target) return null;
+
+      const resolution = resolveStressAndPanicEvents(game.crew, [
+        {
+          type: 'panic_trigger',
+          crew: target.name,
+          trigger: 'voluntary',
+          reason: 'Voluntary Panic Check',
+        },
+      ]);
+
+      const nextGame: GameState = {
+        ...game,
+        crew: resolution.updatedCrew,
+      };
+      setGame(nextGame);
+      persistGame(nextGame);
+
+      const summary = resolution.logs.join('\n');
+      void handleAction(`[VOLUNTARY PANIC CHECK]\n${summary}`, nextGame);
+      return resolution.logs[0]?.replace(/\*\*/g, '').replace(/`/g, '') || null;
+    },
+    [game, isProcessing, persistGame, handleAction],
+  );
+
+  // Clear an active Panic condition (e.g., after Shore Leave or rest)
+  const handleClearCrewCondition = useCallback(
+    (crewId: string, condition: string) => {
+      if (!game) return;
+      const updatedCrew = game.crew.map((member) => {
+        if (member.id !== crewId) return member;
+        return {
+          ...member,
+          conditions: (member.conditions || []).filter((c) => c !== condition),
+        };
+      });
+      const updatedGame = { ...game, crew: updatedCrew };
+      setGame(updatedGame);
+      persistGame(updatedGame);
+    },
+    [game, persistGame],
+  );
+
+  // Manually log or remove Discovered Intel / Clues in the Mission Dossier
+  const handleAddClue = useCallback(
+    (clue: string) => {
+      if (!game || !clue.trim()) return;
+      const nextProgress = discoverClue(game.adventureProgress, clue);
+      if (nextProgress === game.adventureProgress) return;
+      const updatedGame = { ...game, adventureProgress: nextProgress };
+      setGame(updatedGame);
+      persistGame(updatedGame);
+    },
+    [game, persistGame],
+  );
+
+  const handleRemoveClue = useCallback(
+    (clue: string) => {
+      if (!game) return;
+      const nextProgress = removeClue(game.adventureProgress, clue);
+      const updatedGame = { ...game, adventureProgress: nextProgress };
+      setGame(updatedGame);
+      persistGame(updatedGame);
+    },
+    [game, persistGame],
   );
 
   // Test LLM connection
@@ -416,6 +540,8 @@ export function App() {
           game={game}
           wardenResponses={wardenResponses}
           isProcessing={isProcessing}
+          showSuggestedOptions={showSuggestedOptions}
+          onToggleSuggestedOptions={() => handleSetSuggestedOptions(!showSuggestedOptions)}
           onAction={handleAction}
           onSave={handleSave}
           onCloudSync={handleManualCloudSync}
@@ -425,6 +551,10 @@ export function App() {
           onExport={handleExport}
           onRepair={handleRepair}
           onUpdateCrewStress={handleUpdateCrewStress}
+          onVoluntaryPanic={handleVoluntaryPanic}
+          onClearCrewCondition={handleClearCrewCondition}
+          onAddClue={handleAddClue}
+          onRemoveClue={handleRemoveClue}
           onOpenConfig={() => setShowConfigModal(true)}
           onOpenCodex={() => setShowCodexModal(true)}
           onReturnHome={() => setView('home')}
@@ -448,6 +578,8 @@ export function App() {
           <div style={styles.modalCard}>
             <ConfigPanel
               config={config}
+              showSuggestedOptions={showSuggestedOptions}
+              onChangeSuggestedOptions={handleSetSuggestedOptions}
               onSave={(newCfg) => {
                 setConfig(newCfg);
                 if (warden) {

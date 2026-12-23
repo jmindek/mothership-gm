@@ -4,7 +4,8 @@ export type StatName = 'STRENGTH' | 'DEXTERITY' | 'INTELLIGENCE' | 'PSYCH';
 
 export const STATS: StatName[] = ['STRENGTH', 'DEXTERITY', 'INTELLIGENCE', 'PSYCH'];
 
-export type StatValue = 0 | 1 | 2 | 3;
+/** Mothership 1e percentile stat value (typically 25–65; legacy 0–3 saves auto-normalize to 25–55) */
+export type StatValue = number;
 
 // ─── Skills ──────────────────────────────────────────────────────────────────
 
@@ -62,10 +63,13 @@ export interface CrewMember {
   role: CrewRole;
   stats: Record<StatName, StatValue>;
   skills: Record<SkillName, number>; // 0-2, skill levels
-  stress: number; // 0-10
-  sanity: number; // 0-10, derived from stress
+  stress: number; // 0-20 (Mothership 1e)
+  sanity: number; // derived composure inverse
   isBreakdown: boolean;
+  isDead?: boolean;
   compulsion?: string;
+  /** Active Mothership 1e Panic conditions (e.g. 'Deflated', 'Jumpy', 'Suspicious', 'Rage') */
+  conditions?: string[];
   health?: number;
   maxHealth?: number;
   wounds?: number;
@@ -113,15 +117,19 @@ export interface Ship {
 export interface SkillCheckResult {
   success: boolean;
   critical: boolean;
-  value: number; // 2d6 + stat
+  /** Mothership 1e d100 roll value (0..99, displayed as 00..99) */
+  value: number;
+  /** Percentile tens & ones digits ([0..9, 0..9]); doubles when dice[0] === dice[1] */
   dice: [number, number];
   stat: StatValue;
+  skillBonus?: number;
+  /** Roll strictly under targetNumber (stat + skillBonus) to succeed */
   targetNumber: number;
 }
 
 export interface StressCheckResult {
   breakdown: boolean;
-  roll: number; // 1d10
+  roll: number; // 1d20 Panic Check (Mothership 1e)
   stressLevel: number;
 }
 

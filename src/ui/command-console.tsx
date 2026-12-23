@@ -1,6 +1,8 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import type { GameState, ShipSystemName } from '../types';
 import type { WardenTurnRetrievalResult } from '../rag/retriever';
+import { formatD100, isD100Double, normalizeStatToD100 } from '../core/dice';
+import { MAX_STRESS } from '../core/stress';
 import { useRag } from './rag-context';
 
 export interface ConsoleMessage {
@@ -15,6 +17,8 @@ interface CommandConsoleProps {
   game: GameState;
   wardenResponses: ConsoleMessage[];
   isProcessing: boolean;
+  showSuggestedOptions?: boolean;
+  onToggleSuggestedOptions?: () => void;
   onAction: (action: string) => void;
   onSave: () => void;
   onCloudSync?: () => void;
@@ -24,6 +28,10 @@ interface CommandConsoleProps {
   onExport: () => void;
   onRepair: (system: ShipSystemName) => void;
   onUpdateCrewStress: (crewId: string, delta: number) => void;
+  onVoluntaryPanic?: (crewId: string) => string | null;
+  onClearCrewCondition?: (crewId: string, condition: string) => void;
+  onAddClue?: (clue: string) => void;
+  onRemoveClue?: (clue: string) => void;
   onOpenConfig: () => void;
   onOpenCodex: () => void;
   onReturnHome: () => void;
@@ -33,6 +41,8 @@ export function CommandConsole({
   game,
   wardenResponses,
   isProcessing,
+  showSuggestedOptions = false,
+  onToggleSuggestedOptions,
   onAction,
   onSave,
   onCloudSync,
@@ -42,27 +52,240 @@ export function CommandConsole({
   onExport,
   onRepair,
   onUpdateCrewStress,
+  onVoluntaryPanic,
+  onClearCrewCondition,
+  onAddClue,
+  onRemoveClue,
   onOpenConfig,
   onOpenCodex,
   onReturnHome,
 }: CommandConsoleProps) {
   const rag = useRag();
   const [input, setInput] = useState('');
+  const [clueDraft, setClueDraft] = useState('');
   const [showDossier, setShowDossier] = useState(true);
   const [expandedSourcesIdx, setExpandedSourcesIdx] = useState<number | null>(null);
   const [saveToast, setSaveToast] = useState(false);
   const [diceLog, setDiceLog] = useState<string | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const [showLogSearch, setShowLogSearch] = useState(false);
+  const [logSearchQuery, setLogSearchQuery] = useState('');
+  const [logSearchScope, setLogSearchScope] = useState<'all' | 'orders'>('all');
+  const [activeSearchMatchIdx, setActiveSearchMatchIdx] = useState(0);
+  const [activeTurnMsgIndex, setActiveTurnMsgIndex] = useState<number | null>(null);
+  const [hoveredTurnIndex, setHoveredTurnIndex] = useState<number | null>(null);
+  const [flashedMsgIndex, setFlashedMsgIndex] = useState<number | null>(null);
 
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messageStreamRef = useRef<HTMLDivElement>(null);
+  const messageNodeRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const prevMsgCountRef = useRef<number>(wardenResponses.length);
+
+  // Auto-scroll to bottom only when new messages arrive or processing starts
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [wardenResponses, isProcessing]);
+    if (wardenResponses.length > prevMsgCountRef.current || isProcessing) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+    prevMsgCountRef.current = wardenResponses.length;
+  }, [wardenResponses.length, isProcessing]);
+
+  // Focus search box when opened
+  useEffect(() => {
+    if (showLogSearch) {
+      searchInputRef.current?.focus();
+    }
+  }, [showLogSearch]);
+
+  // Build navigable Turn Minimap entries (briefing + each player order paired with its Warden reply)
+  const turnEntries = useMemo(() => {
+    const entries: Array<{
+      turnNumber: number;
+      isBriefing: boolean;
+      msgIndex: number;
+      responseIndex?: number;
+      orderPreview: string;
+      responsePreview?: string;
+      hasPanicOrStress: boolean;
+    }> = [];
+
+    let turnCounter = 0;
+    for (let i = 0; i < wardenResponses.length; i++) {
+      const msg = wardenResponses[i];
+      if (i === 0 && msg.type === 'warden') {
+        entries.push({
+          turnNumber: 0,
+          isBriefing: true,
+          msgIndex: 0,
+          orderPreview: 'MISSION BRIEFING',
+          responsePreview: msg.content.replace(/\s+/g, ' ').trim().slice(0, 110),
+          hasPanicOrStress: false,
+        });
+        continue;
+      }
+
+      if (msg.type === 'player') {
+        turnCounter++;
+        // Pair with the next warden response before the next player message
+        let respIdx: number | undefined;
+        let respContent: string | undefined;
+        for (let j = i + 1; j < wardenResponses.length; j++) {
+          if (wardenResponses[j].type === 'player') break;
+          if (wardenResponses[j].type === 'warden') {
+            respIdx = j;
+            respContent = wardenResponses[j].content;
+            break;
+          }
+        }
+        entries.push({
+          turnNumber: turnCounter,
+          isBriefing: false,
+          msgIndex: i,
+          responseIndex: respIdx,
+          orderPreview: msg.content.replace(/\s+/g, ' ').trim().slice(0, 90),
+          responsePreview: respContent?.replace(/\s+/g, ' ').trim().slice(0, 110),
+          hasPanicOrStress: Boolean(
+            respContent && /STRESS & PANIC RESOLUTION|PANIC CHECK REQUIRED|PANIC!/i.test(respContent),
+          ),
+        });
+      }
+    }
+    return entries;
+  }, [wardenResponses]);
+
+  // Compute matching message indices for the collapsible Log Search bar
+  const trimmedSearch = logSearchQuery.trim().toLowerCase();
+  const matchingMessageIndices = useMemo(() => {
+    if (!trimmedSearch) return [];
+    const matches: number[] = [];
+    wardenResponses.forEach((msg, idx) => {
+      if (logSearchScope === 'orders' && msg.type !== 'player') return;
+      if (msg.type === 'system') return;
+      if (msg.content.toLowerCase().includes(trimmedSearch)) {
+        matches.push(idx);
+      }
+    });
+    return matches;
+  }, [wardenResponses, trimmedSearch, logSearchScope]);
+
+  const matchingMsgSet = useMemo(() => new Set(matchingMessageIndices), [matchingMessageIndices]);
+
+  // Reset active match cursor when query or match list changes
+  useEffect(() => {
+    setActiveSearchMatchIdx(0);
+  }, [trimmedSearch, logSearchScope]);
+
+  const scrollToMessage = useCallback((msgIndex: number) => {
+    const node = messageNodeRefs.current.get(msgIndex);
+    if (!node) return;
+    node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    node.focus({ preventScroll: true });
+    setActiveTurnMsgIndex(msgIndex);
+    setFlashedMsgIndex(msgIndex);
+    window.setTimeout(() => {
+      setFlashedMsgIndex((curr) => (curr === msgIndex ? null : curr));
+    }, 1150);
+  }, []);
+
+  // Scrollspy fallback (IntersectionObserver) + aria-current sync for browsers without CSS scroll-target-group
+  useEffect(() => {
+    const root = messageStreamRef.current;
+    if (!root || turnEntries.length === 0) return;
+
+    const observedNodes: Array<{ idx: number; el: HTMLDivElement }> = [];
+    for (const entry of turnEntries) {
+      const el = messageNodeRefs.current.get(entry.msgIndex);
+      if (el) observedNodes.push({ idx: entry.msgIndex, el });
+    }
+    if (observedNodes.length === 0) return;
+
+    const observer = new IntersectionObserver(
+      (ioEntries) => {
+        const visible = ioEntries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible.length > 0) {
+          const rawIdx = visible[0].target.getAttribute('data-msg-index');
+          if (rawIdx !== null) {
+            setActiveTurnMsgIndex(Number(rawIdx));
+          }
+        }
+      },
+      { root, rootMargin: '-12% 0px -65% 0px', threshold: 0 },
+    );
+
+    observedNodes.forEach(({ el }) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [turnEntries]);
+
+  const jumpToSearchMatch = useCallback(
+    (nextPos: number) => {
+      if (matchingMessageIndices.length === 0) return;
+      const wrapped =
+        ((nextPos % matchingMessageIndices.length) + matchingMessageIndices.length) %
+        matchingMessageIndices.length;
+      setActiveSearchMatchIdx(wrapped);
+      scrollToMessage(matchingMessageIndices[wrapped]);
+    },
+    [matchingMessageIndices, scrollToMessage],
+  );
+
+  const renderHighlightedText = (text: string): React.ReactNode => {
+    if (!trimmedSearch) return text;
+    const lower = text.toLowerCase();
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    let matchIdx = lower.indexOf(trimmedSearch, cursor);
+    let keyCounter = 0;
+
+    while (matchIdx !== -1) {
+      if (matchIdx > cursor) {
+        parts.push(text.slice(cursor, matchIdx));
+      }
+      parts.push(
+        <mark key={keyCounter++} className="mosh-search-mark">
+          {text.slice(matchIdx, matchIdx + trimmedSearch.length)}
+        </mark>,
+      );
+      cursor = matchIdx + trimmedSearch.length;
+      matchIdx = lower.indexOf(trimmedSearch, cursor);
+    }
+
+    if (cursor < text.length) {
+      parts.push(text.slice(cursor));
+    }
+    return parts.length > 0 ? parts : text;
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim() || isProcessing) return;
     onAction(input.trim());
     setInput('');
+  };
+
+  // IME-safe Enter to submit; Shift+Enter inserts a newline naturally in the textarea
+  const handleOrdersKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
+      e.currentTarget.form?.requestSubmit();
+    }
+  };
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setShowLogSearch(false);
+      setLogSearchQuery('');
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      jumpToSearchMatch(activeSearchMatchIdx + (e.shiftKey ? -1 : 1));
+    }
   };
 
   const handleQuickPrompt = (promptText: string) => {
@@ -76,53 +299,48 @@ export function CommandConsole({
     setTimeout(() => setSaveToast(false), 2500);
   };
 
-  // Tactical Dice Roller Handlers
+  // Tactical Dice Roller Handlers (Mothership 1e: d100 roll-under, 1d10 damage/tables, 1d20 Panic)
   const rollD100 = (statName?: string, target?: number) => {
-    const roll = Math.floor(Math.random() * 100) + 1;
-    const isDouble = roll % 11 === 0 || roll === 100;
-    const critText = isDouble ? ' [CRITICAL!]' : '';
-    let resultMsg = `DICE // Rolled d100: [ ${roll} ]${critText}`;
+    const roll = Math.floor(Math.random() * 100); // 00–99
+    const formatted = formatD100(roll);
+    const isDouble = isD100Double(roll);
+    const critText = isDouble ? ' [DOUBLES -> CRITICAL!]' : '';
+    let resultMsg = `DICE // Rolled d100: [ ${formatted} ]${critText}`;
     if (statName && target !== undefined) {
-      const success = roll <= target;
-      resultMsg += ` vs ${statName} (${target}) &rarr; ${success ? 'SUCCESS' : 'FAILURE'}`;
+      const success = roll === 0 ? true : roll === 99 ? false : roll < target;
+      const label = isDouble
+        ? success
+          ? 'CRITICAL SUCCESS'
+          : 'CRITICAL FAILURE'
+        : success
+        ? 'SUCCESS'
+        : 'FAILURE';
+      resultMsg += ` vs ${statName} (${target}) → ${label}`;
     }
     setDiceLog(resultMsg);
-    onAction(`[SURVIVOR ROLLED D100]: ${roll}${critText}`);
+    onAction(`[SURVIVOR ROLLED D100]: ${formatted}${critText}`);
   };
 
-  const rollPanic = (crewName: string, stress: number) => {
+  const rollPanic = (crewId: string, crewName: string, stress: number) => {
+    if (onVoluntaryPanic) {
+      const summary = onVoluntaryPanic(crewId);
+      if (summary) setDiceLog(summary);
+      return;
+    }
     const roll = Math.floor(Math.random() * 20) + 1;
     const panics = roll <= stress;
-    const panicEffects = [
-      'Laser Focus (+1 to next roll)',
-      'Major Adrenaline Rush',
-      'Distrustful (will not accept aid)',
-      'Rattled (-1 to next roll)',
-      'Flight (must retreat immediately)',
-      'Freeze (incapacitated for 1 round)',
-      'Scream (increases nearby crew stress +1)',
-      'Berserk (attacks nearest target)',
-      'Catatonic (faints / unresponsive)',
-      'Heart Attack / Total Shock',
-    ];
-    const effect = panics
-      ? panicEffects[Math.min(roll - 1, panicEffects.length - 1)]
-      : 'Maintains Composure';
-
-    const resultMsg = `PANIC CHECK // ${crewName} rolled 1d20: [ ${roll} ] vs Stress (${stress}) &rarr; ${
-      panics ? `PANIC! Effect: ${effect}` : 'COMPOSED'
+    const resultMsg = `PANIC CHECK // ${crewName} rolled 1d20: [ ${roll} ] vs Stress (${stress}) → ${
+      panics ? 'PANIC!' : 'COMPOSED'
     }`;
     setDiceLog(resultMsg);
-    onAction(`[PANIC CHECK]: ${crewName} rolled 1d20: ${roll} vs Stress (${stress}). Outcome: ${effect}`);
+    onAction(`[PANIC CHECK]: ${crewName} rolled 1d20: ${roll} vs Stress (${stress}).`);
   };
 
-  const roll2d6 = () => {
-    const d1 = Math.floor(Math.random() * 6) + 1;
-    const d2 = Math.floor(Math.random() * 6) + 1;
-    const total = d1 + d2;
-    const resultMsg = `DICE // Rolled 2d6: [ ${d1} + ${d2} = ${total} ]`;
+  const rollD10 = () => {
+    const roll = Math.floor(Math.random() * 10) + 1;
+    const resultMsg = `DICE // Rolled 1d10: [ ${roll} ]`;
     setDiceLog(resultMsg);
-    onAction(`[SURVIVOR ROLLED 2D6]: ${d1} + ${d2} = ${total}`);
+    onAction(`[SURVIVOR ROLLED 1D10]: ${roll}`);
   };
 
   const activeAct = game.adventure?.acts.find(
@@ -258,15 +476,23 @@ export function CommandConsole({
 
             <div style={styles.crewList}>
               {game.crew.map((member) => {
-                const isHighStress = member.stress >= 7;
-                const isCriticalStress = member.stress >= 9;
+                const isDead = Boolean(
+                  member.isDead ||
+                    member.health === 0 ||
+                    member.conditions?.some((c) => c.toLowerCase() === 'deceased'),
+                );
+                const isHighStress = member.stress >= 10;
+                const isCriticalStress = member.stress >= 15;
 
                 return (
                   <div
                     key={member.id}
                     style={{
                       ...styles.crewCard,
-                      borderLeft: isCriticalStress
+                      opacity: isDead ? 0.58 : 1,
+                      borderLeft: isDead
+                        ? '3px solid var(--mosh-red)'
+                        : isCriticalStress
                         ? '3px solid var(--mosh-red)'
                         : isHighStress
                         ? '3px solid var(--mosh-amber)'
@@ -280,7 +506,9 @@ export function CommandConsole({
                       </div>
                       <span
                         className={`mosh-tag ${
-                          member.isBreakdown
+                          isDead
+                            ? 'mosh-tag-red'
+                            : member.isBreakdown
                             ? 'mosh-tag-red'
                             : isCriticalStress
                             ? 'mosh-tag-red'
@@ -289,32 +517,36 @@ export function CommandConsole({
                             : 'mosh-tag-muted'
                         }`}
                       >
-                        {member.isBreakdown ? 'BREAKDOWN' : `STRESS: ${member.stress}/10`}
+                        {isDead
+                          ? 'KIA // DECEASED'
+                          : member.isBreakdown
+                          ? `BREAKDOWN (${member.stress}/${MAX_STRESS})`
+                          : `STRESS: ${member.stress}/${MAX_STRESS}`}
                       </span>
                     </div>
 
-                    {/* Stress Pip Meter */}
+                    {/* Stress Pip Meter (0-20 Mothership 1e scale) */}
                     <div style={styles.stressMeter}>
                       <div
                         style={{
                           ...styles.stressMeterFill,
-                          width: `${Math.min(member.stress * 10, 100)}%`,
+                          width: `${Math.min((member.stress / MAX_STRESS) * 100, 100)}%`,
                           backgroundColor:
-                            member.stress >= 8
+                            member.stress >= 15
                               ? 'var(--mosh-red)'
-                              : member.stress >= 5
+                              : member.stress >= 10
                               ? 'var(--mosh-amber)'
                               : 'var(--mosh-green)',
                         }}
                       />
                     </div>
 
-                    {/* Compact Stats */}
+                    {/* Compact Stats (Mothership 1e percentile scale; auto-normalizes legacy 0-3 saves) */}
                     <div style={styles.statsRow}>
-                      <span>STR {member.stats.STRENGTH}</span>
-                      <span>DEX {member.stats.DEXTERITY}</span>
-                      <span>INT {member.stats.INTELLIGENCE}</span>
-                      <span>PSY {member.stats.PSYCH}</span>
+                      <span>STR {normalizeStatToD100(member.stats.STRENGTH)}</span>
+                      <span>DEX {normalizeStatToD100(member.stats.DEXTERITY)}</span>
+                      <span>INT {normalizeStatToD100(member.stats.INTELLIGENCE)}</span>
+                      <span>PSY {normalizeStatToD100(member.stats.PSYCH)}</span>
                     </div>
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: 'var(--text-muted)' }}>
@@ -326,6 +558,26 @@ export function CommandConsole({
                         </span>
                       )}
                     </div>
+
+                    {member.conditions && member.conditions.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '2px' }}>
+                        {member.conditions.map((cond) => (
+                          <span
+                            key={cond}
+                            className="mosh-tag mosh-tag-red"
+                            style={{ fontSize: '9px', cursor: onClearCrewCondition ? 'pointer' : 'default' }}
+                            title={
+                              onClearCrewCondition
+                                ? `Active condition: ${cond}. Click to clear.`
+                                : `Active condition: ${cond}`
+                            }
+                            onClick={() => onClearCrewCondition?.(member.id, cond)}
+                          >
+                            {cond.toUpperCase()} {onClearCrewCondition ? '×' : ''}
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     {/* Crew Quick Controls */}
                     <div style={styles.crewControlsRow}>
@@ -346,9 +598,11 @@ export function CommandConsole({
                         - RELIEF
                       </button>
                       <button
-                        onClick={() => rollPanic(member.name, member.stress)}
+                        onClick={() => rollPanic(member.id, member.name, member.stress)}
+                        disabled={isProcessing}
                         className="mosh-btn mosh-btn-danger"
                         style={{ padding: '2px 6px', fontSize: '10px', marginLeft: 'auto' }}
+                        title="Voluntary 1d20 Panic Check"
                       >
                         PANIC 1d20
                       </button>
@@ -428,11 +682,12 @@ export function CommandConsole({
                 ROLL d100
               </button>
               <button
-                onClick={() => roll2d6()}
+                onClick={() => rollD10()}
                 className="mosh-btn"
                 style={{ flex: 1, padding: '6px', fontSize: '11px' }}
+                title="Roll 1d10 for Mothership 1e damage or tables"
               >
-                ROLL 2d6
+                ROLL 1d10
               </button>
             </div>
 
@@ -447,119 +702,332 @@ export function CommandConsole({
         {/* Center Column: The Warden Terminal (Narrative Log) */}
         <section style={styles.terminalCenter}>
           <div style={styles.terminalHeader}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <span className="mosh-tag mosh-tag-yellow">TRANSMISSION LOG</span>
               <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
                 ENCRYPTED WARDEN FREQUENCY // 842.1 MHz
               </span>
             </div>
 
-            {isProcessing && (
-              <div style={styles.decodingBadge}>
-                <span className="mosh-led-green mosh-led-blink" />
-                <span style={{ fontSize: '11px', color: 'var(--mosh-yellow)' }}>
-                  RECEIVING TRANSMISSION...
-                </span>
-              </div>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLogSearch((prev) => {
+                    if (prev) setLogSearchQuery('');
+                    return !prev;
+                  });
+                }}
+                className={`mosh-btn ${showLogSearch ? 'mosh-btn-cyan' : ''}`}
+                style={{ padding: '3px 8px', fontSize: '10px' }}
+                title="Search previous orders and Warden responses"
+              >
+                {showLogSearch ? 'FIND [-]' : 'FIND'}
+              </button>
+
+              {onToggleSuggestedOptions && (
+                <button
+                  type="button"
+                  onClick={onToggleSuggestedOptions}
+                  className={`mosh-btn ${showSuggestedOptions ? 'mosh-btn-cyan' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: '10px' }}
+                  title={
+                    showSuggestedOptions
+                      ? 'Warden "YOUR OPTIONS" prompts are ON (spoiler-filtered). Click to disable for pure player-driven play.'
+                      : 'Warden "YOUR OPTIONS" prompts are OFF (player-driven mode). Click to enable suggested options.'
+                  }
+                >
+                  OPTIONS: {showSuggestedOptions ? 'ON' : 'OFF'}
+                </button>
+              )}
+
+              {isProcessing && (
+                <div style={styles.decodingBadge}>
+                  <span className="mosh-led-green mosh-led-blink" />
+                  <span style={{ fontSize: '11px', color: 'var(--mosh-yellow)' }}>
+                    RECEIVING TRANSMISSION...
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Message Stream */}
-          <div style={styles.messageStream}>
-            {wardenResponses.map((msg, index) => {
-              if (msg.type === 'warden') {
-                const ragInfo = msg.retrieval;
-                const hasSources = Boolean(ragInfo && ragInfo.allResults.length > 0);
-                const isExpanded = expandedSourcesIdx === index;
+          {/* Collapsible Log Search Bar */}
+          {showLogSearch && (
+            <div style={styles.logSearchBar}>
+              <label htmlFor="log-search-input" className="sr-only">
+                Search previous orders and Warden responses
+              </label>
+              <input
+                ref={searchInputRef}
+                id="log-search-input"
+                type="search"
+                value={logSearchQuery}
+                onChange={(e) => setLogSearchQuery(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="Search previous orders & responses (Enter: next · Shift+Enter: prev · Esc: close)..."
+                style={styles.logSearchInput}
+              />
+              <button
+                type="button"
+                onClick={() => setLogSearchScope((s) => (s === 'all' ? 'orders' : 'all'))}
+                className={`mosh-btn ${logSearchScope === 'orders' ? 'mosh-btn-cyan' : ''}`}
+                style={{ padding: '4px 8px', fontSize: '10px' }}
+                title="Toggle between searching all transmissions or only your orders"
+              >
+                {logSearchScope === 'orders' ? 'ORDERS ONLY' : 'ALL LOGS'}
+              </button>
+              <span style={{ fontSize: '10px', color: 'var(--text-muted)', minWidth: '72px', textAlign: 'center' }}>
+                {!trimmedSearch
+                  ? `${turnEntries.filter((t) => !t.isBriefing).length} TURNS`
+                  : matchingMessageIndices.length === 0
+                  ? '0 MATCHES'
+                  : `${Math.min(activeSearchMatchIdx + 1, matchingMessageIndices.length)} / ${matchingMessageIndices.length}`}
+              </span>
+              <button
+                type="button"
+                disabled={matchingMessageIndices.length === 0}
+                onClick={() => jumpToSearchMatch(activeSearchMatchIdx - 1)}
+                className="mosh-btn"
+                style={{ padding: '4px 7px', fontSize: '10px' }}
+                aria-label="Previous match"
+                title="Previous match (Shift+Enter)"
+              >
+                ▲
+              </button>
+              <button
+                type="button"
+                disabled={matchingMessageIndices.length === 0}
+                onClick={() => jumpToSearchMatch(activeSearchMatchIdx + 1)}
+                className="mosh-btn"
+                style={{ padding: '4px 7px', fontSize: '10px' }}
+                aria-label="Next match"
+                title="Next match (Enter)"
+              >
+                ▼
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLogSearch(false);
+                  setLogSearchQuery('');
+                }}
+                className="mosh-btn"
+                style={{ padding: '4px 7px', fontSize: '10px' }}
+                aria-label="Close search"
+                title="Close search (Esc)"
+              >
+                ×
+              </button>
+            </div>
+          )}
 
-                return (
-                  <div key={index} style={styles.wardenBubble}>
-                    <div style={styles.messageMeta}>
-                      <span className="mosh-tag mosh-tag-yellow">[ WARDEN // TRANSMISSION ]</span>
-                      {hasSources && ragInfo && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!rag.gmMode) {
-                              onOpenCodex();
-                              return;
-                            }
-                            setExpandedSourcesIdx(isExpanded ? null : index);
-                          }}
-                          className="mosh-btn"
-                          style={{ padding: '2px 7px', fontSize: '9px', marginLeft: 'auto' }}
-                          title={
-                            rag.gmMode
-                              ? 'Inspect retrieved RAG chunks grounding this Warden reply'
-                              : 'Spoiler Shield active — unlock GM Mode in Codex to inspect RAG chunks'
-                          }
-                        >
-                          {rag.gmMode
-                            ? `RAG: ${ragInfo.allResults.length} CHUNKS · ${ragInfo.mode.toUpperCase()} · ${ragInfo.tookMs}ms ${isExpanded ? '[-]' : '[+]'}`
-                            : `RAG GROUNDED (${ragInfo.allResults.length} · SHIELDED)`}
-                        </button>
+          {/* Message Stream + Floating Right-Side Turn Minimap */}
+          <div style={styles.messageStreamWrapper}>
+            <div
+              ref={messageStreamRef}
+              role="region"
+              aria-label="Transmission log"
+              tabIndex={0}
+              style={styles.messageStream}
+            >
+              {wardenResponses.map((msg, index) => {
+                const isFlashed = flashedMsgIndex === index;
+                const bindNodeRef = (el: HTMLDivElement | null) => {
+                  if (el) messageNodeRefs.current.set(index, el);
+                  else messageNodeRefs.current.delete(index);
+                };
+
+                if (msg.type === 'warden') {
+                  const ragInfo = msg.retrieval;
+                  const hasSources = Boolean(ragInfo && ragInfo.allResults.length > 0);
+                  const isExpanded = expandedSourcesIdx === index;
+
+                  return (
+                    <div
+                      key={index}
+                      id={`turn-msg-${index}`}
+                      data-msg-index={index}
+                      tabIndex={-1}
+                      ref={bindNodeRef}
+                      className={isFlashed ? 'mosh-msg-flash' : undefined}
+                      style={styles.wardenBubble}
+                    >
+                      <div style={styles.messageMeta}>
+                        <span className="mosh-tag mosh-tag-yellow">[ WARDEN // TRANSMISSION ]</span>
+                        {hasSources && ragInfo && rag.gmMode && (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedSourcesIdx(isExpanded ? null : index)}
+                            className="mosh-btn"
+                            style={{ padding: '2px 7px', fontSize: '9px', marginLeft: 'auto' }}
+                            title="Inspect retrieved RAG chunks grounding this Warden reply (GM Mode)"
+                          >
+                            RAG: {ragInfo.allResults.length} CHUNKS · {ragInfo.mode.toUpperCase()} · {ragInfo.tookMs}ms {isExpanded ? '[-]' : '[+]'}
+                          </button>
+                        )}
+                      </div>
+                      <div style={styles.wardenContent}>
+                        {logSearchScope === 'all' ? renderHighlightedText(msg.content) : msg.content}
+                      </div>
+                      {hasSources && ragInfo && rag.gmMode && isExpanded && (
+                        <div style={styles.ragSourcesDrawer}>
+                          <div style={{ fontSize: '10px', color: 'var(--mosh-cyan)', fontWeight: 700, marginBottom: '6px' }}>
+                            RETRIEVED GM CONTEXT (~{ragInfo.totalTokens} TOKENS · {ragInfo.mode.toUpperCase()})
+                          </div>
+                          {ragInfo.allResults.map((src) => {
+                            const isPinned = ragInfo.pinnedModuleResults?.some(
+                              (p) => p.chunk.id === src.chunk.id,
+                            );
+                            return (
+                              <div key={src.chunk.id} style={styles.ragSourceItem}>
+                                <div style={{ fontSize: '10px', color: 'var(--mosh-yellow)', fontWeight: 700 }}>
+                                  [{isPinned ? 'PINNED · ' : ''}{src.doc.category.toUpperCase()}] {src.doc.title}
+                                  {src.chunk.page !== undefined ? ` · p.${src.chunk.page}` : ''}
+                                  {src.chunk.heading ? ` · ${src.chunk.heading}` : ''}
+                                </div>
+                                <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                  {src.chunk.text.slice(0, 220)}
+                                  {src.chunk.text.length > 220 ? '...' : ''}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       )}
                     </div>
-                    <div style={styles.wardenContent}>
+                  );
+                }
+
+                if (msg.type === 'player') {
+                  return (
+                    <div
+                      key={index}
+                      id={`turn-msg-${index}`}
+                      data-msg-index={index}
+                      tabIndex={-1}
+                      ref={bindNodeRef}
+                      className={isFlashed ? 'mosh-msg-flash' : undefined}
+                      style={styles.playerBubble}
+                    >
+                      <div style={styles.messageMeta}>
+                        <span className="mosh-tag mosh-tag-cyan">
+                          [ SURVIVOR // {msg.playerName || 'SURVIVOR'} ]
+                        </span>
+                      </div>
+                      <div style={styles.playerContent}>
+                        {renderHighlightedText(msg.content)}
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={index}
+                    id={`turn-msg-${index}`}
+                    data-msg-index={index}
+                    tabIndex={-1}
+                    ref={bindNodeRef}
+                    style={styles.systemBubble}
+                  >
+                    <span className="mosh-tag mosh-tag-muted">[ SYSTEM TELEMETRY ]</span>
+                    <div style={{ color: 'var(--mosh-amber)', marginTop: '4px' }}>
                       {msg.content}
                     </div>
-                    {hasSources && ragInfo && rag.gmMode && isExpanded && (
-                      <div style={styles.ragSourcesDrawer}>
-                        <div style={{ fontSize: '10px', color: 'var(--mosh-cyan)', fontWeight: 700, marginBottom: '6px' }}>
-                          RETRIEVED GM CONTEXT (~{ragInfo.totalTokens} TOKENS · {ragInfo.mode.toUpperCase()})
-                        </div>
-                        {ragInfo.allResults.map((src) => (
-                          <div key={src.chunk.id} style={styles.ragSourceItem}>
-                            <div style={{ fontSize: '10px', color: 'var(--mosh-yellow)', fontWeight: 700 }}>
-                              [{src.doc.category.toUpperCase()}] {src.doc.title}
-                              {src.chunk.page !== undefined ? ` · p.${src.chunk.page}` : ''}
-                              {src.chunk.heading ? ` · ${src.chunk.heading}` : ''}
-                            </div>
-                            <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '2px' }}>
-                              {src.chunk.text.slice(0, 220)}
-                              {src.chunk.text.length > 220 ? '...' : ''}
-                            </div>
-                          </div>
-                        ))}
+                  </div>
+                );
+              })}
+
+              {isProcessing && (
+                <div style={styles.typingIndicator}>
+                  <span className="mosh-led-green mosh-led-blink" />
+                  <span>The Warden is analyzing the operational environment...</span>
+                </div>
+              )}
+
+              <div ref={messagesEndRef} />
+            </div>
+
+            {/* Floating Vertical Turn Bullets (Quick Jump to Previous Orders & Responses) */}
+            {turnEntries.length >= 2 && (
+              <>
+                <nav
+                  aria-label="Quick jump to previous orders and responses"
+                  className="mosh-turn-rail"
+                  onMouseLeave={() => setHoveredTurnIndex(null)}
+                >
+                  {turnEntries.map((entry, idx) => {
+                    const isCurrent = activeTurnMsgIndex === entry.msgIndex;
+                    const isSearchMatch =
+                      Boolean(trimmedSearch) &&
+                      (matchingMsgSet.has(entry.msgIndex) ||
+                        (entry.responseIndex !== undefined && matchingMsgSet.has(entry.responseIndex)));
+                    const dotClasses = [
+                      'mosh-turn-dot',
+                      isCurrent ? 'target-current' : '',
+                      isSearchMatch ? 'is-search-match' : '',
+                      entry.hasPanicOrStress ? 'is-panic-turn' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ');
+
+                    return (
+                      <a
+                        key={entry.msgIndex}
+                        href={`#turn-msg-${entry.msgIndex}`}
+                        className={dotClasses}
+                        aria-current={isCurrent ? 'true' : undefined}
+                        aria-label={
+                          entry.isBriefing
+                            ? 'Jump to Mission Briefing'
+                            : `Jump to Order ${entry.turnNumber}: ${entry.orderPreview}`
+                        }
+                        onMouseEnter={() => setHoveredTurnIndex(idx)}
+                        onFocus={() => setHoveredTurnIndex(idx)}
+                        onBlur={() => setHoveredTurnIndex((curr) => (curr === idx ? null : curr))}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          scrollToMessage(entry.msgIndex);
+                        }}
+                      >
+                        <span className="mosh-turn-dot-pip" />
+                      </a>
+                    );
+                  })}
+                </nav>
+
+                {/* Hover / Focus Preview Popover beside the Floating Rail */}
+                {hoveredTurnIndex !== null && turnEntries[hoveredTurnIndex] && (
+                  <div style={styles.turnPreviewCard} role="status" aria-live="polite">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
+                      <span className="mosh-tag mosh-tag-yellow">
+                        {turnEntries[hoveredTurnIndex].isBriefing
+                          ? 'BRIEFING'
+                          : `ORDER #${turnEntries[hoveredTurnIndex].turnNumber}`}
+                      </span>
+                      {turnEntries[hoveredTurnIndex].hasPanicOrStress && (
+                        <span className="mosh-tag mosh-tag-red" style={{ fontSize: '9px' }}>
+                          STRESS / PANIC
+                        </span>
+                      )}
+                    </div>
+                    {!turnEntries[hoveredTurnIndex].isBriefing && (
+                      <div style={{ fontSize: '11px', color: 'var(--mosh-cyan)', fontWeight: 700, marginBottom: '4px' }}>
+                        &gt; {turnEntries[hoveredTurnIndex].orderPreview}
+                        {turnEntries[hoveredTurnIndex].orderPreview.length >= 90 ? '…' : ''}
+                      </div>
+                    )}
+                    {turnEntries[hoveredTurnIndex].responsePreview && (
+                      <div style={{ fontSize: '10px', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                        {turnEntries[hoveredTurnIndex].responsePreview}
+                        {turnEntries[hoveredTurnIndex].responsePreview!.length >= 110 ? '…' : ''}
                       </div>
                     )}
                   </div>
-                );
-              }
-
-              if (msg.type === 'player') {
-                return (
-                  <div key={index} style={styles.playerBubble}>
-                    <div style={styles.messageMeta}>
-                      <span className="mosh-tag mosh-tag-cyan">
-                        [ SURVIVOR // {msg.playerName || 'SURVIVOR'} ]
-                      </span>
-                    </div>
-                    <div style={styles.playerContent}>
-                      {msg.content}
-                    </div>
-                  </div>
-                );
-              }
-
-              return (
-                <div key={index} style={styles.systemBubble}>
-                  <span className="mosh-tag mosh-tag-muted">[ SYSTEM TELEMETRY ]</span>
-                  <div style={{ color: 'var(--mosh-amber)', marginTop: '4px' }}>
-                    {msg.content}
-                  </div>
-                </div>
-              );
-            })}
-
-            {isProcessing && (
-              <div style={styles.typingIndicator}>
-                <span className="mosh-led-green mosh-led-blink" />
-                <span>The Warden is analyzing the operational environment...</span>
-              </div>
+                )}
+              </>
             )}
-
-            <div ref={messagesEndRef} />
           </div>
 
           {/* Quick Tactical Action Chips */}
@@ -586,15 +1054,21 @@ export function CommandConsole({
             ))}
           </div>
 
-          {/* Action Input Form */}
+          {/* Action Input Form (Enter submits, Shift+Enter inserts newline) */}
           <form onSubmit={handleSubmit} style={styles.inputForm}>
             <div style={styles.inputPrefix}>&gt;</div>
-            <input
-              type="text"
+            <label htmlFor="orders-input" className="sr-only">
+              Enter orders or action
+            </label>
+            <textarea
+              id="orders-input"
+              rows={1}
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Enter orders or action (e.g. 'I unseal the airlock and examine the distress beacon')..."
+              onKeyDown={handleOrdersKeyDown}
+              placeholder="Enter orders or action (Enter to transmit · Shift+Enter for new line)..."
               disabled={isProcessing}
+              className="mosh-orders-textarea"
               style={styles.actionInput}
               autoFocus
             />
@@ -602,7 +1076,7 @@ export function CommandConsole({
               type="submit"
               disabled={isProcessing || !input.trim()}
               className="mosh-btn mosh-btn-primary"
-              style={{ padding: '10px 20px', minWidth: '110px' }}
+              style={{ padding: '10px 20px', minWidth: '110px', alignSelf: 'flex-end' }}
             >
               {isProcessing ? 'TRANSMITTING...' : 'TRANSMIT'}
             </button>
@@ -647,16 +1121,59 @@ export function CommandConsole({
 
                   {game.adventureProgress.discoveredClues.length === 0 ? (
                     <p style={{ fontSize: '11px', color: 'var(--text-dim)' }}>
-                      // No intelligence logged yet. Investigate the environment to uncover clues.
+                      // No intelligence logged yet. Investigate the environment or log your own intel below.
                     </p>
                   ) : (
                     <ul style={styles.clueList}>
                       {game.adventureProgress.discoveredClues.map((clue, i) => (
-                        <li key={i} style={styles.clueItem}>
-                          {clue}
+                        <li key={i} style={styles.clueItemRow}>
+                          <span style={{ flex: 1 }}>{clue}</span>
+                          {onRemoveClue && (
+                            <button
+                              type="button"
+                              onClick={() => onRemoveClue(clue)}
+                              style={styles.clueRemoveBtn}
+                              aria-label={`Remove clue: ${clue}`}
+                              title="Remove intel entry"
+                            >
+                              ×
+                            </button>
+                          )}
                         </li>
                       ))}
                     </ul>
+                  )}
+
+                  {onAddClue && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!clueDraft.trim()) return;
+                        onAddClue(clueDraft.trim());
+                        setClueDraft('');
+                      }}
+                      style={styles.clueForm}
+                    >
+                      <label htmlFor="manual-clue-input" className="sr-only">
+                        Log discovered intel or clue
+                      </label>
+                      <input
+                        id="manual-clue-input"
+                        type="text"
+                        value={clueDraft}
+                        onChange={(e) => setClueDraft(e.target.value)}
+                        placeholder="+ Log intel / clue..."
+                        style={styles.clueInput}
+                      />
+                      <button
+                        type="submit"
+                        disabled={!clueDraft.trim()}
+                        className="mosh-btn"
+                        style={{ padding: '4px 8px', fontSize: '10px' }}
+                      >
+                        ADD
+                      </button>
+                    </form>
                   )}
                 </div>
 
@@ -894,13 +1411,52 @@ const styles: Record<string, React.CSSProperties> = {
     alignItems: 'center',
     gap: '8px',
   },
+  logSearchBar: {
+    padding: '6px 16px',
+    backgroundColor: 'var(--bg-console)',
+    borderBottom: '1px solid var(--border-medium)',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '6px',
+  },
+  logSearchInput: {
+    flex: 1,
+    fontFamily: 'var(--font-mono)',
+    fontSize: '12px',
+    padding: '5px 10px',
+    backgroundColor: 'var(--bg-inset)',
+    border: '1px solid var(--border-bright)',
+    color: 'var(--text-primary)',
+    outline: 'none',
+  },
+  messageStreamWrapper: {
+    position: 'relative',
+    flex: 1,
+    display: 'flex',
+    overflow: 'hidden',
+  },
   messageStream: {
     flex: 1,
-    padding: '20px',
+    padding: '20px 44px 20px 20px',
     overflowY: 'auto',
     display: 'flex',
     flexDirection: 'column',
     gap: '16px',
+    outline: 'none',
+  },
+  turnPreviewCard: {
+    position: 'absolute',
+    top: '50%',
+    right: '44px',
+    transform: 'translateY(-50%)',
+    width: '280px',
+    padding: '10px 12px',
+    backgroundColor: 'var(--bg-console)',
+    border: '1px solid var(--mosh-cyan)',
+    borderLeft: '3px solid var(--mosh-yellow)',
+    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.75)',
+    zIndex: 25,
+    pointerEvents: 'none',
   },
   messageMeta: {
     marginBottom: '6px',
@@ -951,6 +1507,7 @@ const styles: Record<string, React.CSSProperties> = {
     lineHeight: 1.5,
     fontSize: '13px',
     fontWeight: 600,
+    whiteSpace: 'pre-wrap',
   },
   systemBubble: {
     padding: '8px 12px',
@@ -984,7 +1541,7 @@ const styles: Record<string, React.CSSProperties> = {
     backgroundColor: 'var(--bg-console)',
     borderTop: '1px solid var(--border-medium)',
     display: 'flex',
-    alignItems: 'center',
+    alignItems: 'flex-end',
     gap: '10px',
   },
   inputPrefix: {
@@ -992,6 +1549,7 @@ const styles: Record<string, React.CSSProperties> = {
     fontFamily: 'var(--font-mono)',
     fontSize: '18px',
     fontWeight: 800,
+    paddingBottom: '6px',
   },
   actionInput: {
     flex: 1,
@@ -1067,12 +1625,41 @@ const styles: Record<string, React.CSSProperties> = {
     flexDirection: 'column',
     gap: '6px',
   },
-  clueItem: {
+  clueItemRow: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: '6px',
     fontSize: '11px',
-    color: 'var(--text-primary)',
-    backgroundColor: 'var(--bg-card)',
+    color: 'var(--mosh-cyan)',
+    backgroundColor: 'var(--bg-inset)',
     padding: '6px 8px',
     borderLeft: '2px solid var(--mosh-cyan)',
+    lineHeight: 1.4,
+  },
+  clueRemoveBtn: {
+    background: 'none',
+    border: 'none',
+    color: 'var(--text-dim)',
+    cursor: 'pointer',
+    fontSize: '12px',
+    lineHeight: 1,
+    padding: '0 2px',
+    flexShrink: 0,
+  },
+  clueForm: {
+    display: 'flex',
+    gap: '6px',
+    marginTop: '4px',
+  },
+  clueInput: {
+    flex: 1,
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    padding: '5px 8px',
+    backgroundColor: 'var(--bg-inset)',
+    border: '1px solid var(--border-medium)',
+    color: 'var(--text-primary)',
+    outline: 'none',
   },
   moduleSpecsBox: {
     backgroundColor: 'var(--bg-inset)',

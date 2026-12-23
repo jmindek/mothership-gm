@@ -36,9 +36,9 @@ export const DEFAULT_RAG_CONFIG: RagConfig = isHostedOrigin()
       embeddingModel: '',
       apiKey: '',
       rerankModel: '',
-      moduleTopK: 5,
+      moduleTopK: 7,
       codexTopK: 3,
-      maxContextTokens: 3200,
+      maxContextTokens: 5200,
     }
   : {
       // Same-origin Vite dev proxy -> LITELLM_BASE_URL with LITELLM_API_KEY injected server-side from .env.local
@@ -46,9 +46,9 @@ export const DEFAULT_RAG_CONFIG: RagConfig = isHostedOrigin()
       embeddingModel: '',
       apiKey: '',
       rerankModel: '',
-      moduleTopK: 5,
+      moduleTopK: 7,
       codexTopK: 3,
-      maxContextTokens: 3200,
+      maxContextTokens: 5200,
     };
 
 export function isAwsLlmProxyUrl(baseUrl: string): boolean {

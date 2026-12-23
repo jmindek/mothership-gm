@@ -16,9 +16,15 @@ const DEFAULT_OVERLAP_CHARS = 150;
 const DEFAULT_MIN_CHUNK_CHARS = 40;
 
 const PAGE_MARKER_RE = /\n?---\s*\[PAGE\s+(\d+)\]\s*---\n?/gi;
-const SCENARIO_HEADER_RE = /\bScenario\s+(\d+)\b(?:\s*[:–-]\s*([A-Za-z0-9'’\s-]{3,48}))?/i;
+// Match explicit anthology scenario section headers (e.g. "Scenario 1: Distress Signals" or standalone "SCENARIO 2"),
+// NOT mid-sentence cross-references like "(see Scenario 2)" or "covered in Scenario 3".
+const SCENARIO_EXPLICIT_TITLE_RE =
+  /(?:^|\n)\s*Scenario\s+(\d+)\s*[:–-]\s*([A-Za-z0-9'’\s-]{3,48})/i;
+const SCENARIO_STANDALONE_LINE_RE = /^\s*SCENARIO\s+(\d+)(?:\s*[:–-]\s*.{2,60})?\s*$/i;
+const SCENARIO_INLINE_HEADER_RE =
+  /(?<!\b(?:see|in|from|to|of|during|after|before|for|with|and|or)\s)(?<!\()\bScenario\s+(\d+)\s*[:–-]\s*([A-Za-z][A-Za-z0-9'’\s-]{2,42})/i;
 const MARKDOWN_HEADING_RE = /^#{1,4}\s+(.{2,80})$/;
-const ALLCAPS_HEADING_RE = /^[A-Z0-9][A-Z0-9\s/:'’&()-]{3,55}$/;
+const ALLCAPS_HEADING_RE = /^[A-Z0-9][A-Z0-9\s/:'’&().-]{3,55}$/;
 
 export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
@@ -55,9 +61,20 @@ function detectHeadingInLine(line: string): string | undefined {
 function detectScenarioId(text: string): string | undefined {
   // Ignore Mothership anthology running tab headers ("SCENARIO 1 SCENARIO 2 SCENARIO 3 SCENARIO 4")
   const cleaned = text.replace(/SCENARIO\s+1\s+SCENARIO\s+2\s+SCENARIO\s+3\s+SCENARIO\s+4/gi, '');
-  const match = cleaned.match(SCENARIO_HEADER_RE);
-  if (!match) return undefined;
-  return `scenario-${match[1]}`;
+
+  const explicit = cleaned.match(SCENARIO_EXPLICIT_TITLE_RE);
+  if (explicit) return `scenario-${explicit[1]}`;
+
+  for (const line of cleaned.split('\n')) {
+    const standalone = line.match(SCENARIO_STANDALONE_LINE_RE);
+    if (standalone) return `scenario-${standalone[1]}`;
+  }
+
+  // Fallback for flattened single-line PDFs: only match "Scenario N: Title" when not a cross-reference
+  const inline = cleaned.match(SCENARIO_INLINE_HEADER_RE);
+  if (inline) return `scenario-${inline[1]}`;
+
+  return undefined;
 }
 
 interface PageSlice {
