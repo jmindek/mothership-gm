@@ -22,7 +22,7 @@ import {
   recordAction,
   updateShip,
 } from './core/session';
-import { initProgress } from './adventures/progress';
+import { initProgress, discoverClue, removeClue } from './adventures/progress';
 import { getFirstScene } from './adventures/loader';
 import { Warden } from './ai/warden';
 import { DEFAULT_LITELLM_CONFIG, isAvailable, type LLMConfig } from './ai/llm/openai-compatible';
@@ -289,9 +289,17 @@ export function App() {
       try {
         const result = await warden.processAction(action, activeGame, 'Commander', 'player-1');
 
-        const baseGame = result.updatedCrew
+        let baseGame = result.updatedCrew
           ? { ...activeGame, crew: result.updatedCrew }
           : activeGame;
+
+        if (result.discoveredClues && result.discoveredClues.length > 0) {
+          let nextProgress = baseGame.adventureProgress;
+          for (const clue of result.discoveredClues) {
+            nextProgress = discoverClue(nextProgress, clue);
+          }
+          baseGame = { ...baseGame, adventureProgress: nextProgress };
+        }
 
         const updatedGame = recordAction(baseGame, {
           playerId: 'player-1',
@@ -473,6 +481,30 @@ export function App() {
     [game, persistGame],
   );
 
+  // Manually log or remove Discovered Intel / Clues in the Mission Dossier
+  const handleAddClue = useCallback(
+    (clue: string) => {
+      if (!game || !clue.trim()) return;
+      const nextProgress = discoverClue(game.adventureProgress, clue);
+      if (nextProgress === game.adventureProgress) return;
+      const updatedGame = { ...game, adventureProgress: nextProgress };
+      setGame(updatedGame);
+      persistGame(updatedGame);
+    },
+    [game, persistGame],
+  );
+
+  const handleRemoveClue = useCallback(
+    (clue: string) => {
+      if (!game) return;
+      const nextProgress = removeClue(game.adventureProgress, clue);
+      const updatedGame = { ...game, adventureProgress: nextProgress };
+      setGame(updatedGame);
+      persistGame(updatedGame);
+    },
+    [game, persistGame],
+  );
+
   // Test LLM connection
   const handleTestLLM = async (testConfig: LLMConfig) => {
     return isAvailable(testConfig);
@@ -521,6 +553,8 @@ export function App() {
           onUpdateCrewStress={handleUpdateCrewStress}
           onVoluntaryPanic={handleVoluntaryPanic}
           onClearCrewCondition={handleClearCrewCondition}
+          onAddClue={handleAddClue}
+          onRemoveClue={handleRemoveClue}
           onOpenConfig={() => setShowConfigModal(true)}
           onOpenCodex={() => setShowCodexModal(true)}
           onReturnHome={() => setView('home')}

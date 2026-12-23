@@ -205,4 +205,55 @@ describe('Automatic Mothership 1e Stress & Panic Engine', () => {
     expect(shipCrit.logs).toHaveLength(4);
     expect(shipCrit.logs.every((l) => l.includes('PANIC CHECK REQUIRED'))).toBe(true);
   });
+
+  it('salvages truncated/spaced WARDEN_EVENTS tags, marks deceased crew KIA, and auto-rolls Panic Checks for all 3 surviving witnesses', () => {
+    const crew = makeCrew();
+    const exactPlaytestTranscript = [
+      'The Android pulls until his joints creak, but Aris remains stuck in the mud, his head lolling back, eyes open and glassy. The carcinid is gone. The grenade is lost in the pit. Dr. Aris is dead.',
+      '',
+      'The sight of the creature emerging from the marine\'s body, the blood, and the subsequent loss of your colleague hangs heavy in the air. The horror of the encounter settles over the squad.',
+      '',
+      'The pit is silent. The carcinid has fled. You are left with a dead scientist and a hole in the ground.',
+      '',
+      '<! --WARDEN_EVENTS:{"events":[{"type":"horror_stress","crew":"Sgt. Vance","amount":1,"reason":"Witnessed carcinid emergence and death of Dr. Aris"},{"type":"horror_stress","crew":"Cole","amount":1,"reason":"Witnessed carcinid emergence and death of Dr. Aris"},{"type":"horror_stress","crew":"Unit 7-K","amount',
+    ].join('\n');
+
+    // Vance rolls 2 (<= 3 -> PANIC!), Cole rolls 18 (> 3 -> COMPOSED), Unit 7-K rolls 15 (> 1 -> COMPOSED)
+    const res = processWardenStressAndPanic(exactPlaytestTranscript, crew, {
+      rng: makeSequenceRng([2, 18, 15]),
+    });
+
+    // 1. Raw truncated tag MUST be completely stripped
+    expect(res.text).not.toContain('WARDEN_EVENTS');
+    expect(res.text).not.toContain('<! --');
+
+    // 2. Dr. Aris MUST be marked KIA / Deceased and NOT gain Stress or roll Panic
+    const aris = res.updatedCrew.find((c) => c.name === 'Dr. Aris')!;
+    expect(aris.isDead).toBe(true);
+    expect(aris.health).toBe(0);
+    expect(aris.conditions).toContain('Deceased');
+    expect(res.text).toContain('**Dr. Aris** — **KIA / DECEASED**');
+
+    // 3. All 3 surviving witnesses gain horror stress (including salvaged Vance/Cole + topped-up Unit 7-K)
+    //    AND all 3 automatically roll 1d20 Panic Checks for witnessing Dr. Aris die!
+    const vance = res.updatedCrew.find((c) => c.name === 'Sgt. Vance')!;
+    const cole = res.updatedCrew.find((c) => c.name === 'Cole')!;
+    const unit7k = res.updatedCrew.find((c) => c.name === 'Unit 7-K')!;
+
+    expect(vance.stress).toBe(4); // 2 + 1 (horror) + 1 (Nervous from Panic roll 2)
+    expect(cole.stress).toBe(3); // 2 + 1 (horror)
+    expect(unit7k.stress).toBe(1); // 0 + 1 (horror topped up after truncation)
+
+    expect(res.text).toContain('**Sgt. Vance** — **PANIC CHECK REQUIRED** (Witnessing crewmember death (Dr. Aris))');
+    expect(res.text).toContain('**Cole** — **PANIC CHECK REQUIRED** (Witnessing crewmember death (Dr. Aris))');
+    expect(res.text).toContain('**Unit 7-K** — **PANIC CHECK REQUIRED** (Witnessing crewmember death (Dr. Aris))');
+
+    // 4. Subsequent turn mentioning "Dr. Aris is dead" must NOT re-trigger crew_death
+    const nextTurn = processWardenStressAndPanic(
+      'You glance back at where Dr. Aris is dead in the mud and check the bulkhead.',
+      res.updatedCrew,
+      { rng: makeSequenceRng([1, 1, 1]) },
+    );
+    expect(nextTurn.hasChanges).toBe(false);
+  });
 });

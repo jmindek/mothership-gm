@@ -312,4 +312,42 @@ describe('Warden RAG prompt assembly & context window', () => {
       'Your pulse rifle burst misses the target and chews sparks out of the steel bulkhead.';
     expect(stripFailedCheckSpoilers(combatReply)).toBe(combatReply);
   });
+
+  it('extracts and deduplicates clue_discovered events from Warden turns and passes clues into GAME STATE', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content:
+                'You recover a blood-smeared keycard labeled HERON STATION REACTOR from the terminal tray.\n<!--WARDEN_EVENTS:{"events":[{"type":"clue_discovered","clue":"Recovered Heron Station Reactor keycard from Greta Base terminal"},{"type":"clue_discovered","clue":"greta base radio tower is offline"}]}-->',
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const warden = new Warden({ baseUrl: '/api/llm', model: 'qwen-35b-hifi' });
+    warden.initialize(null);
+    const game = createNewGame([], createShip('USC Nostromo'));
+    game.adventureProgress.discoveredClues = ['Greta Base radio tower is offline'];
+
+    const res = await warden.processAction('Inspect the terminal tray', game, 'Commander', 'p1');
+    // Existing clue deduplicated case-insensitively; new clue returned & logged in narration
+    expect(res.discoveredClues).toEqual([
+      'Recovered Heron Station Reactor keycard from Greta Base terminal',
+    ]);
+    expect(res.response).toContain('**DISCOVERED INTEL**');
+    expect(res.response).toContain('Recovered Heron Station Reactor keycard');
+    expect(res.response).not.toContain('WARDEN_EVENTS');
+
+    // Existing clue was included in GAME STATE user prompt sent to the LLM
+    const sentBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const userMsg = sentBody.messages[sentBody.messages.length - 1].content as string;
+    expect(userMsg).toContain('Discovered Intel / Clues:');
+    expect(userMsg).toContain('Greta Base radio tower is offline');
+  });
 });

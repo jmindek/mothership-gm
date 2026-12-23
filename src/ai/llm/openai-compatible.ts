@@ -24,7 +24,7 @@ export interface LLMResponse {
 
 const DEFAULT_CONFIG: Partial<LLMConfig> = {
   temperature: 0.7,
-  maxTokens: 4096,
+  maxTokens: 6144,
 };
 
 function isHostedOrigin(): boolean {
@@ -79,14 +79,14 @@ export const DEFAULT_LITELLM_CONFIG: LLMConfig = isHostedOrigin()
       model: '',
       apiKey: '',
       temperature: 0.7,
-      maxTokens: 4096,
+      maxTokens: 6144,
     }
   : {
       baseUrl: '/api/llm',
       model: 'qwen-35b-hifi',
       apiKey: '',
       temperature: 0.7,
-      maxTokens: 4096,
+      maxTokens: 6144,
     };
 
 function stripThinkBlocks(text: string): string {

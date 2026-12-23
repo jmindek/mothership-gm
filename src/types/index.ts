@@ -66,6 +66,7 @@ export interface CrewMember {
   stress: number; // 0-20 (Mothership 1e)
   sanity: number; // derived composure inverse
   isBreakdown: boolean;
+  isDead?: boolean;
   compulsion?: string;
   /** Active Mothership 1e Panic conditions (e.g. 'Deflated', 'Jumpy', 'Suspicious', 'Rage') */
   conditions?: string[];

@@ -249,3 +249,118 @@ body {
 .picker-dialog {
   z-index: 2001 !important;
 }
+
+/* Visually hidden accessible label */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Auto-growing multi-line Orders textarea (field-sizing with graceful fallback) */
+.mosh-orders-textarea {
+  field-sizing: content;
+  height: auto;
+  min-block-size: 38px;
+  max-block-size: 10lh;
+  width: 100%;
+  resize: none;
+  overflow-y: auto;
+  line-height: 1.45;
+}
+
+.mosh-orders-textarea:focus {
+  border-color: var(--mosh-yellow) !important;
+  box-shadow: 0 0 0 1px rgba(255, 230, 0, 0.25);
+}
+
+/* Floating vertical turn minimap rail with native scrollspy + fallback */
+.mosh-turn-rail {
+  scroll-target-group: auto;
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 5px;
+  background-color: rgba(11, 14, 19, 0.88);
+  border: 1px solid var(--border-medium);
+  max-height: 76%;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.mosh-turn-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.mosh-turn-dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 14px;
+  text-decoration: none;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mosh-turn-dot-pip {
+  display: block;
+  width: 6px;
+  height: 6px;
+  background-color: var(--border-bright);
+  border: 1px solid var(--text-dim);
+  transition: transform 0.14s ease, background-color 0.14s ease, width 0.14s ease, border-color 0.14s ease;
+}
+
+.mosh-turn-dot:hover .mosh-turn-dot-pip,
+.mosh-turn-dot:focus-visible .mosh-turn-dot-pip {
+  width: 11px;
+  background-color: var(--mosh-cyan);
+  border-color: var(--mosh-cyan);
+}
+
+.mosh-turn-dot:is(:target-current, .target-current) .mosh-turn-dot-pip {
+  width: 12px;
+  height: 6px;
+  background-color: var(--mosh-yellow);
+  border-color: var(--mosh-yellow);
+  box-shadow: 0 0 8px rgba(255, 230, 0, 0.55);
+}
+
+.mosh-turn-dot.is-search-match .mosh-turn-dot-pip {
+  background-color: var(--mosh-amber);
+  border-color: var(--mosh-yellow);
+}
+
+.mosh-turn-dot.is-panic-turn .mosh-turn-dot-pip {
+  border-color: var(--mosh-red);
+}
+
+/* Search highlight & jump flash */
+.mosh-search-mark {
+  background-color: rgba(255, 230, 0, 0.32);
+  color: var(--mosh-yellow);
+  padding: 0 2px;
+  border-bottom: 1px solid var(--mosh-yellow);
+}
+
+@keyframes mosh-jump-pulse {
+  0% { box-shadow: 0 0 0 2px var(--mosh-yellow), 0 0 18px rgba(255, 230, 0, 0.45); }
+  100% { box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); }
+}
+
+.mosh-msg-flash {
+  animation: mosh-jump-pulse 1.1s ease-out;
+}

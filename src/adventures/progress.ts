@@ -51,15 +51,28 @@ export function completeScene(
 }
 
 /**
- * Discover a clue during a scene.
+ * Discover a clue during a scene (case-insensitive deduplication).
  */
 export function discoverClue(progress: AdventureProgress, clue: string): AdventureProgress {
-  if (progress.discoveredClues.includes(clue)) {
+  const cleaned = clue.trim();
+  if (!cleaned) return progress;
+  const lower = cleaned.toLowerCase();
+  if (progress.discoveredClues.some((c) => c.trim().toLowerCase() === lower)) {
     return progress;
   }
   return {
     ...progress,
-    discoveredClues: [...progress.discoveredClues, clue],
+    discoveredClues: [...progress.discoveredClues, cleaned],
+  };
+}
+
+/**
+ * Remove a clue from the discovered intel log.
+ */
+export function removeClue(progress: AdventureProgress, clue: string): AdventureProgress {
+  return {
+    ...progress,
+    discoveredClues: progress.discoveredClues.filter((c) => c !== clue),
   };
 }
 

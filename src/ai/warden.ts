@@ -16,6 +16,7 @@ import {
 } from '../core/dice';
 import {
   detectFallbackEventsFromText,
+  extractNewCluesFromEvents,
   extractWardenEvents,
   resolveStressAndPanicEvents,
 } from '../core/stress-panic-engine';
@@ -40,6 +41,7 @@ export interface ProcessActionResult {
   updatedAction: PlayerAction;
   updatedCrew?: CrewMember[];
   stressPanicLogs?: string[];
+  discoveredClues?: string[];
   retrieval?: WardenTurnRetrievalResult;
   engineRoll?: DeterministicRollContext;
 }
@@ -300,9 +302,21 @@ export class Warden {
       : [...structuredEvents, ...fallbackEvents];
 
     const stressPanicResolution = resolveStressAndPanicEvents(gameState.crew, effectiveEvents);
-    const finalContent = stressPanicResolution.hasChanges
+    const newlyDiscoveredClues = extractNewCluesFromEvents(
+      structuredEvents,
+      gameState.adventureProgress.discoveredClues,
+    );
+
+    let finalContent = stressPanicResolution.hasChanges
       ? `${narratedContent}${stressPanicResolution.formattedBlock}`
       : narratedContent;
+
+    if (newlyDiscoveredClues.length > 0) {
+      const intelLines = newlyDiscoveredClues.map((c) => `- **INTEL LOGGED:** ${c}`).join('\n');
+      finalContent += stressPanicResolution.hasChanges
+        ? `\n${intelLines}`
+        : `\n\n---\n**DISCOVERED INTEL**\n${intelLines}`;
+    }
 
     // Store compact turn history only (no duplicate GAME STATE or ephemeral RAG blocks)
     this.turnHistory.push({ role: 'user', content: `[${playerName}]: ${action}` });
@@ -325,6 +339,7 @@ export class Warden {
       updatedAction,
       updatedCrew: stressPanicResolution.hasChanges ? stressPanicResolution.updatedCrew : undefined,
       stressPanicLogs: stressPanicResolution.hasChanges ? stressPanicResolution.logs : undefined,
+      discoveredClues: newlyDiscoveredClues.length > 0 ? newlyDiscoveredClues : undefined,
       retrieval,
       engineRoll,
     };

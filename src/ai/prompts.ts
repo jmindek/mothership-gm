@@ -93,14 +93,16 @@ RULES (MOTHERSHIP 1E):
     8) Loss of an organic pet.
     9) Android Trauma Response (engine cascades automatically): when an Android panics, every close friendly crewmember makes a Fear Save at Disadvantage.
   * MACHINE-READABLE ENGINE TAG (REQUIRED WHENEVER ANY STRESS OR PANIC TRIGGER OCCURS):
-    At the very end of your response, append ONE hidden HTML comment tag so the deterministic engine updates crew vitals, rolls any required 1d20 Panic Checks / Fear Saves, and prints the exact Stress & Panic Resolution block for the player:
+    At the very end of your response, append ONE compact hidden HTML comment tag (exact prefix \`<!--WARDEN_EVENTS:\`, no spaces inside \`<!--\`) so the deterministic engine updates crew vitals, rolls any required 1d20 Panic Checks / Fear Saves, and prints the exact Stress & Panic Resolution block for the player:
     <!--WARDEN_EVENTS:{"events":[...]}-->
-    Valid event objects:
+    Valid event objects (prefer \`"crew":"ALL"\` instead of repeating identical objects for every crewmember!):
+    - {"type":"crew_death","crew":"<Deceased Crew Name>","reason":"<short reason>"} (engine marks them Deceased and automatically rolls Panic Checks for ALL surviving witnesses!)
     - {"type":"failed_check","crew":"<Exact Crew Name>","checkKind":"stat|sanity_save|fear_save|body_save|rest_save|shore_leave_sanity|exhaustion_body_save","critical":false,"reason":"<short reason>"}
     - {"type":"horror_stress","crew":"<Exact Crew Name or ALL>","amount":1,"reason":"<short reason>"}
     - {"type":"pet_event","crew":"<Exact Crew Name>","petKind":"organic|synthetic","severity":"damaged|lost","reason":"<short reason>"}
     - {"type":"panic_trigger","crew":"<Exact Crew Name or ALL>","trigger":"critical_failure|crew_death|ship_critical_failure|horrific_encounter|desperate_situation|voluntary|shore_leave_crit_fail","reason":"<short reason>"}
-    Omit the tag if NO Stress or Panic trigger occurred on this turn. Do NOT manually roll 1d20 Panic Checks in prose — emit the tag and let the engine roll and report them.
+    - {"type":"clue_discovered","clue":"<concise 1-sentence intel/lead/item/confirmed threat actually discovered by the crew>"} (STRICT: ONLY log facts the crew actually observed or uncovered in-world — NEVER log undiscovered GM secrets or failed-check misses!)
+    Omit the tag if NO Stress, Panic, or Clue event occurred on this turn. Do NOT write manual "**STRESS GAIN:**" or "**PANIC CHECK:**" tallies in prose — emit the compact tag and let the engine apply and display the authoritative Stress & Panic Resolution block.
 - Stats: STRENGTH, DEXTERITY, INTELLIGENCE, PSYCH (percentile scale, typically 25–65).
 - Skills: ATHLETICS, COMBAT, ENGINEERING, PILOTING, COMPUTERS, SCIENCE, MEDICINE, NAVIGATION, PERCEPTION, PERSUASION, STEALTH, SURVIVAL (Trained +10, Expert +15, Master +20).
 - Ship systems: LIFE_SUPPORT, NAVIGATION, WEAPONS, SHIELDS, PROPULSION, COMMUNICATIONS, POWER. Each has integrity 0-10.
@@ -193,13 +195,20 @@ export function buildUserMessage(
         c.conditions && c.conditions.length > 0 ? ` | Conditions: ${c.conditions.join(', ')}` : '';
       const hpPart =
         c.health !== undefined ? ` | HP: ${c.health}/${c.maxHealth ?? c.health}` : '';
-      return `${c.name} (${c.role}): STR ${str} DEX ${dex} INT ${int} PSY ${psy}${skillsPart}${hpPart} | Stress: ${c.stress}/${MAX_STRESS}${conditionsPart}`;
+      const statusTag = c.isDead || c.health === 0 ? ' [DECEASED]' : '';
+      return `${c.name} (${c.role})${statusTag}: STR ${str} DEX ${dex} INT ${int} PSY ${psy}${skillsPart}${hpPart} | Stress: ${c.stress}/${MAX_STRESS}${conditionsPart}`;
     })
     .join('\n');
 
   const nonFunctional = Object.values(gameState.ship.systems)
     .filter((s) => !s.isFunctional)
     .map((s) => s.name);
+
+  const discoveredClues = gameState.adventureProgress.discoveredClues || [];
+  const cluesBlock =
+    discoveredClues.length > 0
+      ? `\nDiscovered Intel / Clues:\n${discoveredClues.map((clue) => `- ${clue}`).join('\n')}`
+      : '';
 
   return `GAME STATE:
 Crew:
@@ -213,7 +222,7 @@ ${gameState.adventure ? (() => {
   const act = gameState.adventure.acts.find((a) => a.id === gameState.adventureProgress.currentActId);
   const sceneIndex = act?.scenes.findIndex((s) => s.id === gameState.adventureProgress.currentSceneId) ?? 0;
   return `Adventure Progress: Act ${gameState.adventure.acts.findIndex((a) => a.id === gameState.adventureProgress.currentActId) + 1}, Scene ${sceneIndex + 1}`;
-})() : 'No active adventure'}
+})() : 'No active adventure'}${cluesBlock}
 
 Player Action: ${action}
 

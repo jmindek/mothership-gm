@@ -50,10 +50,19 @@ export type WardenStressPanicEvent =
       reason?: string;
     }
   | {
+      type: 'crew_death';
+      crew: string; // deceased crew member's name
+      reason?: string;
+    }
+  | {
       type: 'panic_trigger';
       crew: string; // crew name or 'ALL'
       trigger: PanicTriggerKind;
       reason?: string;
+    }
+  | {
+      type: 'clue_discovered';
+      clue: string; // concise player-observed clue/intel
     };
 
 export interface PanicTableEntry {
@@ -247,11 +256,13 @@ export interface StressPanicResolutionResult {
 
 // ─── Structured Tag Extraction & Fallback Outcome Parsing ────────────────────
 
-const WARDEN_EVENTS_TAG_RE = /<!--\s*WARDEN_EVENTS\s*:\s*([\s\S]*?)\s*-->/gi;
+// Tolerates stray spaces (`<! --WARDEN_EVENTS:`) AND truncated end-of-output (no closing `-->`)
+const WARDEN_EVENTS_TAG_RE = /<!\s*--\s*WARDEN_EVENTS\s*:\s*([\s\S]*?)(?:--\s*>|$)/gi;
 
 /**
  * Extract hidden `<!--WARDEN_EVENTS:{...}-->` payloads emitted by the AI Warden
- * and strip the machine-readable comments from player-facing text.
+ * and ALWAYS strip the machine-readable tag (even if malformed or truncated mid-JSON).
+ * If truncated mid-JSON, salvages every complete `{...}` event object written so far.
  */
 export function extractWardenEvents(rawText: string): {
   cleanText: string;
@@ -260,8 +271,10 @@ export function extractWardenEvents(rawText: string): {
   const events: WardenStressPanicEvent[] = [];
   const cleanText = rawText
     .replace(WARDEN_EVENTS_TAG_RE, (_match, jsonBody: string) => {
+      const trimmed = jsonBody.trim();
+      let parsedSuccessfully = false;
       try {
-        const parsed = JSON.parse(jsonBody.trim()) as { events?: unknown[] } | unknown[];
+        const parsed = JSON.parse(trimmed) as { events?: unknown[] } | unknown[];
         const list = Array.isArray(parsed)
           ? parsed
           : parsed && typeof parsed === 'object' && Array.isArray(parsed.events)
@@ -271,8 +284,21 @@ export function extractWardenEvents(rawText: string): {
           const validated = validateEvent(item);
           if (validated) events.push(validated);
         }
+        parsedSuccessfully = true;
       } catch {
-        // Ignore malformed JSON while still stripping the hidden comment tag
+        // Fallback below salvages complete `{...}` objects from truncated JSON
+      }
+
+      if (!parsedSuccessfully) {
+        const objMatches = trimmed.match(/\{[^{}]*\}/g) || [];
+        for (const snippet of objMatches) {
+          try {
+            const validated = validateEvent(JSON.parse(snippet));
+            if (validated) events.push(validated);
+          } catch {
+            // Skip incomplete trailing fragment
+          }
+        }
       }
       return '';
     })
@@ -326,6 +352,26 @@ function validateEvent(raw: unknown): WardenStressPanicEvent | null {
     return { type: 'pet_event', crew, petKind, severity, reason };
   }
 
+  if (type === 'crew_death' && crew) {
+    return { type: 'crew_death', crew, reason };
+  }
+
+  if (type === 'clue_discovered') {
+    const rawClue =
+      typeof obj.clue === 'string'
+        ? obj.clue
+        : typeof obj.text === 'string'
+        ? obj.text
+        : typeof obj.reason === 'string'
+        ? obj.reason
+        : '';
+    const clue = rawClue.replace(/\s+/g, ' ').trim().slice(0, 180);
+    if (clue.length >= 3) {
+      return { type: 'clue_discovered', clue };
+    }
+    return null;
+  }
+
   if (type === 'panic_trigger' && crew) {
     const rawTrigger =
       typeof obj.trigger === 'string' ? obj.trigger.trim().toLowerCase() : 'desperate_situation';
@@ -350,11 +396,23 @@ function validateEvent(raw: unknown): WardenStressPanicEvent | null {
   return null;
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function isCrewDead(member: CrewMember): boolean {
+  return Boolean(
+    member.isDead ||
+      member.health === 0 ||
+      member.conditions?.some((c) => c.toLowerCase() === 'deceased'),
+  );
+}
+
 /**
- * Deterministic safety-net detector: scans formatted check blocks in the Warden's
- * prose (e.g. `**COMPUTERS CHECK (UNIT 7-K)** ... **Outcome:** **Failure**`) so
- * failed Stat Checks, Saves, Critical Failures, and Ship Critical Failures ALWAYS
- * apply Stress & Panic automatically even if the LLM omits `<!--WARDEN_EVENTS:...-->`.
+ * Deterministic safety-net detector: scans the Warden's prose (and salvaged event
+ * reasons) so failed Stat Checks, Saves, Critical Failures, Ship Critical Failures,
+ * Crewmember Deaths, and Horrific Encounters ALWAYS apply Stress & Panic Checks
+ * automatically even if the LLM omits or truncates `<!--WARDEN_EVENTS:...-->`.
  */
 export function detectFallbackEventsFromText(
   text: string,
@@ -364,6 +422,7 @@ export function detectFallbackEventsFromText(
   const detected: WardenStressPanicEvent[] = [];
   const outcomeRe = /\*{0,2}Outcome:?\*{0,2}\s*\*{0,2}(Critical\s+)?Failure\*{0,2}/gi;
 
+  // 1. Detect failed Stat Checks, Saves, Critical Failures, and Ship Critical Failures
   let match: RegExpExecArray | null;
   while ((match = outcomeRe.exec(text)) !== null) {
     const isCritical = Boolean(match[1]);
@@ -392,10 +451,11 @@ export function detectFallbackEventsFromText(
       continue;
     }
 
-    // Match the crew member named closest to this Outcome line
+    // Match the living crew member named closest to this Outcome line
     let matchedMember: CrewMember | undefined;
     let bestPos = -1;
     for (const member of crew) {
+      if (isCrewDead(member)) continue;
       const idx = lowerCtx.lastIndexOf(member.name.toLowerCase());
       if (idx > bestPos) {
         bestPos = idx;
@@ -403,9 +463,10 @@ export function detectFallbackEventsFromText(
       }
     }
 
-    // If only 1 crewmember exists, default to them; otherwise skip if truly ambiguous
-    if (!matchedMember && crew.length === 1) {
-      matchedMember = crew[0];
+    // If only 1 living crewmember exists, default to them; otherwise skip if truly ambiguous
+    const livingCrew = crew.filter((c) => !isCrewDead(c));
+    if (!matchedMember && livingCrew.length === 1) {
+      matchedMember = livingCrew[0];
     }
     if (!matchedMember) continue;
 
@@ -432,6 +493,87 @@ export function detectFallbackEventsFromText(
       critical: isCritical,
       reason,
     });
+  }
+
+  // 2. Detect Crewmember Death in narration or salvaged event reasons (only for currently living crew!)
+  const combinedReasonText = [
+    text,
+    ...existingEvents.map((e) => ('reason' in e ? e.reason || '' : '')),
+  ].join('\n');
+
+  const alreadyReportedDeaths = new Set(
+    existingEvents
+      .filter((e) => e.type === 'crew_death')
+      .map((e) => e.crew.toLowerCase()),
+  );
+
+  for (const member of crew) {
+    if (isCrewDead(member)) continue;
+    if (alreadyReportedDeaths.has(member.name.toLowerCase())) continue;
+
+    const escaped = escapeRegExp(member.name);
+    const deathPatterns = [
+      new RegExp(`\\b${escaped}\\b[^.\\n]{0,40}\\b(?:is\\s+dead|is\\s+deceased|dies|has\\s+died|was\\s+killed|is\\s+killed|perishes)\\b`, 'i'),
+      new RegExp(`\\*{0,2}${escaped}:?\\*{0,2}\\s*(?:[-—–:]\\s*)?\\*{0,2}(?:Deceased|Dead|KIA)\\*{0,2}`, 'i'),
+      new RegExp(`\\b(?:death\\s+of|loss\\s+of)\\s+(?:your\\s+colleague\\s+)?${escaped}\\b`, 'i'),
+    ];
+
+    if (deathPatterns.some((re) => re.test(combinedReasonText))) {
+      detected.push({
+        type: 'crew_death',
+        crew: member.name,
+        reason: `${member.name} died`,
+      });
+      alreadyReportedDeaths.add(member.name.toLowerCase());
+    }
+  }
+
+  // 3. Detect Horrific Encounter / Horror Stress mentioned in prose when not already covered by structured events
+  const hasAnyHorrorStress = existingEvents.some((e) => e.type === 'horror_stress');
+  const hasAnyPanicEvent =
+    existingEvents.some((e) => e.type === 'panic_trigger' || e.type === 'crew_death') ||
+    detected.some((e) => e.type === 'panic_trigger' || e.type === 'crew_death');
+
+  const horrificEncounterRe =
+    /\b(?:witnessed?\s+(?:a\s+|the\s+)?horrific|horror\s+of\s+the\s+encounter|horrifying\s+(?:entity|creature|monster|sight)|emerging\s+from\s+(?:the\s+)?(?:body|chest|corpse|marine)|carcinid\s+emergence)\b/i;
+
+  if (horrificEncounterRe.test(combinedReasonText)) {
+    // If truncated tag only covered SOME living crew with horror_stress, top up remaining living crew
+    const horrorCoveredNames = new Set(
+      existingEvents
+        .filter((e) => e.type === 'horror_stress')
+        .map((e) => e.crew.toLowerCase()),
+    );
+    const horrorCoveredAll = horrorCoveredNames.has('all');
+    if (!horrorCoveredAll) {
+      for (const member of crew) {
+        if (isCrewDead(member) || alreadyReportedDeaths.has(member.name.toLowerCase())) continue;
+        if (!horrorCoveredNames.has(member.name.toLowerCase())) {
+          detected.push({
+            type: 'horror_stress',
+            crew: member.name,
+            amount: 1,
+            reason: 'Witnessed horrific entity',
+          });
+        }
+      }
+    }
+
+    if (!hasAnyPanicEvent && !hasAnyHorrorStress) {
+      detected.push({
+        type: 'panic_trigger',
+        crew: 'ALL',
+        trigger: 'horrific_encounter',
+        reason: 'Horrific encounter',
+      });
+    } else if (!hasAnyPanicEvent) {
+      detected.push({
+        type: 'panic_trigger',
+        crew: 'ALL',
+        trigger: 'horrific_encounter',
+        reason: 'Witnessed horrific entity',
+      });
+    }
   }
 
   return detected;
@@ -499,17 +641,31 @@ function formatPanicTriggerLabel(trigger: PanicTriggerKind): string {
 
 // ─── Core Deterministic Resolution Engine ────────────────────────────────────
 
-function resolveTargetCrewIndices(crew: CrewMember[], selector: string): number[] {
+function resolveTargetCrewIndices(
+  crew: CrewMember[],
+  selector: string,
+  options: { includeDead?: boolean } = {},
+): number[] {
   const clean = selector.trim().toLowerCase();
   if (!clean) return [];
+  const isEligible = (m: CrewMember) => Boolean(options.includeDead) || !isCrewDead(m);
+
   if (clean === 'all' || clean === 'crew' || clean === 'everyone' || clean === 'all crew') {
-    return crew.map((_, idx) => idx);
+    const indices: number[] = [];
+    crew.forEach((m, idx) => {
+      if (isEligible(m)) indices.push(idx);
+    });
+    return indices;
   }
-  const exactIdx = crew.findIndex((c) => c.name.toLowerCase() === clean || c.id.toLowerCase() === clean);
+  const exactIdx = crew.findIndex(
+    (c) => (c.name.toLowerCase() === clean || c.id.toLowerCase() === clean) && isEligible(c),
+  );
   if (exactIdx >= 0) return [exactIdx];
 
   const partialIdx = crew.findIndex(
-    (c) => c.name.toLowerCase().includes(clean) || clean.includes(c.name.toLowerCase()),
+    (c) =>
+      (c.name.toLowerCase().includes(clean) || clean.includes(c.name.toLowerCase())) &&
+      isEligible(c),
   );
   return partialIdx >= 0 ? [partialIdx] : [];
 }
@@ -567,6 +723,7 @@ export function resolveStressAndPanicEvents(
   const grantStress = (idx: number, amount: number, reason: string) => {
     if (amount <= 0) return;
     const member = crew[idx];
+    if (isCrewDead(member)) return;
     const before = member.stress;
     const after = Math.min(MAX_STRESS, before + amount);
     crew[idx] = {
@@ -582,6 +739,7 @@ export function resolveStressAndPanicEvents(
   const applyDamage = (idx: number, damage: number, reason: string) => {
     if (damage <= 0) return;
     const member = crew[idx];
+    if (isCrewDead(member)) return;
     const currentHp = member.health ?? 14;
     const nextHp = Math.max(0, currentHp - damage);
     crew[idx] = {
@@ -599,7 +757,7 @@ export function resolveStressAndPanicEvents(
       failedMember.role === 'SCIENTIST' || failedMember.role === 'SCIENCE_OFFICER';
     if (isScientist && (checkKind === 'sanity_save' || checkKind === 'shore_leave_sanity')) {
       for (let otherIdx = 0; otherIdx < crew.length; otherIdx++) {
-        if (otherIdx === failedIdx) continue;
+        if (otherIdx === failedIdx || isCrewDead(crew[otherIdx])) continue;
         grantStress(
           otherIdx,
           1,
@@ -611,7 +769,7 @@ export function resolveStressAndPanicEvents(
     // 2. Deflated Condition: crewmembers with Deflated gain +1 Stress whenever a close crewmember fails a Save
     if (isSaveCheckKind(checkKind)) {
       for (let otherIdx = 0; otherIdx < crew.length; otherIdx++) {
-        if (otherIdx === failedIdx) continue;
+        if (otherIdx === failedIdx || isCrewDead(crew[otherIdx])) continue;
         if (hasCondition(crew[otherIdx], 'Deflated')) {
           grantStress(
             otherIdx,
@@ -624,11 +782,42 @@ export function resolveStressAndPanicEvents(
   };
 
   const enqueuePanic = (idx: number, trigger: PanicTriggerKind, reason: string) => {
+    if (isCrewDead(crew[idx])) return;
     // Avoid queueing duplicate panic checks for someone who already panicked on this turn
     if (panickedIds.has(crew[idx].id)) return;
     if (pendingPanicQueue.some((p) => p.idx === idx)) return;
     pendingPanicQueue.push({ idx, trigger, reason });
   };
+
+  // Phase 0: Mark any newly deceased crewmembers first so they don't receive Stress/Panic
+  // and automatically queue Panic Checks for all surviving witnesses!
+  for (const event of events) {
+    if (event.type !== 'crew_death') continue;
+    const targets = resolveTargetCrewIndices(crew, event.crew, { includeDead: false });
+    for (const deadIdx of targets) {
+      const deceased = crew[deadIdx];
+      crew[deadIdx] = addCondition(
+        {
+          ...deceased,
+          isDead: true,
+          health: 0,
+        },
+        'Deceased',
+      );
+      const deathReason = event.reason || `${deceased.name} died`;
+      logs.push(`- **${deceased.name}** — **KIA / DECEASED** (${deathReason})`);
+
+      // All surviving crewmembers who witnessed the death must roll a Panic Check
+      for (let survivorIdx = 0; survivorIdx < crew.length; survivorIdx++) {
+        if (survivorIdx === deadIdx || isCrewDead(crew[survivorIdx])) continue;
+        enqueuePanic(
+          survivorIdx,
+          'crew_death',
+          `Witnessing crewmember death (${deceased.name})`,
+        );
+      }
+    }
+  }
 
   // Phase 1: Process direct Stress & Panic triggers
   for (const event of events) {
@@ -730,7 +919,7 @@ export function resolveStressAndPanicEvents(
     }
     if (effect.nearbyStressDelta) {
       for (let otherIdx = 0; otherIdx < crew.length; otherIdx++) {
-        if (otherIdx === next.idx) continue;
+        if (otherIdx === next.idx || isCrewDead(crew[otherIdx])) continue;
         grantStress(
           otherIdx,
           effect.nearbyStressDelta,
@@ -743,7 +932,7 @@ export function resolveStressAndPanicEvents(
     // must make a Fear Save at Disadvantage (roll d100 twice, take the higher/worse roll vs PSYCH)
     if (member.role === 'ANDROID') {
       for (let otherIdx = 0; otherIdx < crew.length; otherIdx++) {
-        if (otherIdx === next.idx) continue;
+        if (otherIdx === next.idx || isCrewDead(crew[otherIdx])) continue;
         const ally = crew[otherIdx];
         const target = normalizeStatToD100(ally.stats.PSYCH);
         const r1 = rng.rollD100();
@@ -779,7 +968,7 @@ export function resolveStressAndPanicEvents(
     if (panickedIds.size >= 2 && !multiplePanicCascadeFired) {
       multiplePanicCascadeFired = true;
       for (let otherIdx = 0; otherIdx < crew.length; otherIdx++) {
-        if (panickedIds.has(crew[otherIdx].id)) continue;
+        if (panickedIds.has(crew[otherIdx].id) || isCrewDead(crew[otherIdx])) continue;
         enqueuePanic(
           otherIdx,
           'multiple_panics',
@@ -800,6 +989,26 @@ export function resolveStressAndPanicEvents(
     formattedBlock,
     hasChanges: logs.length > 0,
   };
+}
+
+/**
+ * Extract newly discovered, deduplicated clues from `clue_discovered` events.
+ */
+export function extractNewCluesFromEvents(
+  events: readonly WardenStressPanicEvent[],
+  existingClues: readonly string[] = [],
+): string[] {
+  const seen = new Set(existingClues.map((c) => c.trim().toLowerCase()));
+  const added: string[] = [];
+  for (const ev of events) {
+    if (ev.type !== 'clue_discovered') continue;
+    const cleaned = ev.clue.trim();
+    const key = cleaned.toLowerCase();
+    if (!cleaned || seen.has(key)) continue;
+    seen.add(key);
+    added.push(cleaned);
+  }
+  return added;
 }
 
 /**
